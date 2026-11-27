@@ -1,5 +1,6 @@
 from datetime import datetime
 from uuid import UUID
+from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -8,7 +9,7 @@ from app.enums import (AppRole, PlanCode, TicketCategory, TicketChannel, TicketP
 
 
 class SupportDeltas(BaseModel):
-    open_wow: int
+    open_wow: int | None
     resolved_mom_pct: float | None
     first_response_mom_hours: float | None
 
@@ -18,7 +19,7 @@ class SupportSummaryOut(BaseModel):
     in_progress: int
     waiting_user: int
     resolved_30d: int
-    first_response_hours_avg: float
+    first_response_hours_avg: float | None
     csat_avg: float | None
     csat_count: int
     deltas: SupportDeltas
@@ -76,6 +77,45 @@ class TicketOut(BaseModel):
 class Csat(BaseModel):
     score: int
     comment: str | None
+    resolution: Literal['yes', 'partially', 'no'] | None = None
+    answered_at: datetime | None = None
+
+
+class SurveyDeliveryOut(BaseModel):
+    delivery_status: str
+    expires_at: datetime
+    answered_at: datetime | None
+    revoked_at: datetime | None
+    model_config = {'from_attributes': True}
+
+
+class SurveyTokenIn(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    model_config = {'extra': 'forbid'}
+
+
+class SurveyAnswerIn(SurveyTokenIn):
+    score: int = Field(ge=1, le=5, strict=True)
+    resolution: Literal['yes', 'partially', 'no']
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class SurveyPublicOut(BaseModel):
+    number: int
+    expires_at: datetime
+    answered: bool
+    model_config = {'from_attributes': True}
+
+
+class SurveyTokenIn(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    model_config = {'extra': 'forbid'}
+
+
+class SurveyAnswerIn(SurveyTokenIn):
+    score: int = Field(ge=1, le=5, strict=True)
+    resolution: Literal['yes', 'partially', 'no']
+    comment: str | None = Field(default=None, max_length=1000)
 
 
 class TicketDetailOut(TicketOut):
@@ -83,6 +123,8 @@ class TicketDetailOut(TicketOut):
     requester_context: dict | None
     replies_count: int
     csat: Csat | None
+    survey: SurveyDeliveryOut | None = None
+    survey: SurveyDeliveryOut | None = None
 
 
 class TicketCreateIn(BaseModel):

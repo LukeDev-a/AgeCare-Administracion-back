@@ -195,6 +195,20 @@ Table app_accounts {
   }
 }
 
+Table app_preview_access {
+  user_id uuid [pk, not null]
+  password_hash varchar(255) [not null]
+  session_hash varchar(64) [null]
+  expires_at timestamptz [null]
+  failed_attempts integer [not null, note: 'Valor inicial asignado por Python: 0']
+  locked_until timestamptz [null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    session_hash [unique]
+  }
+}
+
 Table app_patients {
   id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
   full_name varchar(120) [not null]
@@ -215,6 +229,30 @@ Table app_memberships {
   }
 
   Note: 'Restricciones CHECK: role IN (\'family\', \'caregiver\', \'elder\', \'doctor\')'
+}
+
+Table app_preview_invitations {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  patient_id uuid [not null]
+  inviter_id uuid [not null]
+  email varchar(254) [not null]
+  token_hash varchar(64) [not null]
+  expires_at timestamptz [not null]
+  accepted_at timestamptz [null]
+  accepted_user_id uuid [null]
+  revoked_at timestamptz [null]
+  delivery_status varchar(16) [not null]
+  payload_encrypted text [null]
+  attempts integer [not null, note: 'Valor inicial asignado por Python: 0']
+  next_attempt_at timestamptz [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    delivery_status [name: 'ix_app_preview_invitations_delivery_status']
+    inviter_id [name: 'ix_app_preview_invitations_inviter_id']
+    patient_id [name: 'ix_app_preview_invitations_patient_id']
+    token_hash [unique]
+  }
 }
 
 Table metrics_daily_users {
@@ -312,6 +350,24 @@ Table feature_usage_window {
     (days_window, feature_key, role) [unique]
     feature_key [name: 'ix_feature_usage_window_feature_key']
   }
+}
+
+Table ops_observations {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  component_key varchar(30) [not null]
+  observed_at timestamptz [not null]
+  duration_ms float [not null]
+  success boolean [not null]
+  source varchar(24) [not null]
+  failure_kind varchar(20) [null]
+
+  indexes {
+    component_key [name: 'ix_ops_observations_component_key']
+    (component_key, observed_at, id) [name: 'ix_ops_observations_component_time']
+    observed_at [name: 'ix_ops_observations_observed_at']
+  }
+
+  Note: 'Restricciones CHECK: component_key IN (\'api_core\', \'auth\', \'database\'); duration_ms >= 0; source IN (\'http_requests\', \'database_probe\')'
 }
 
 Table ops_component_state {
@@ -421,6 +477,29 @@ Table support_tickets {
     requester_email [name: 'ix_support_tickets_requester_email']
     status [name: 'ix_support_tickets_status']
   }
+}
+
+Table support_ticket_surveys {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  ticket_id uuid [not null]
+  token_hash varchar(64) [not null]
+  expires_at timestamptz [not null]
+  answered_at timestamptz [null]
+  revoked_at timestamptz [null]
+  resolution varchar(12) [null]
+  delivery_status varchar(20) [not null, note: 'Valor inicial asignado por Python: queued']
+  payload_encrypted text [null]
+  attempts integer [not null, note: 'Valor inicial asignado por Python: 0']
+  next_attempt_at timestamptz [not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    delivery_status [name: 'ix_support_ticket_surveys_delivery_status']
+    ticket_id [unique]
+    token_hash [unique]
+  }
+
+  Note: 'Restricciones CHECK: resolution IS NULL OR resolution IN (\'yes\',\'partially\',\'no\')'
 }
 
 Table support_ticket_replies {
@@ -754,6 +833,36 @@ Table analytics_cohort_snapshots {
   }
 }
 
+Table analytics_usage_accounts {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  profile varchar(12) [not null]
+  created_at timestamptz [not null]
+  data_origin varchar(12) [not null, note: 'Valor inicial asignado por Python: demo']
+
+  indexes {
+    created_at [name: 'ix_analytics_usage_accounts_created_at']
+  }
+
+  Note: 'Restricciones CHECK: profile IN (\'family\',\'caregiver\',\'elder\',\'doctor\')'
+}
+
+Table analytics_usage_sessions {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  account_id uuid [not null]
+  started_at timestamptz [not null]
+  duration_seconds integer [not null]
+  feature_keys jsonb [not null]
+  data_origin varchar(12) [not null, note: 'Valor inicial asignado por Python: demo']
+
+  indexes {
+    account_id [name: 'ix_analytics_usage_sessions_account_id']
+    started_at [name: 'ix_analytics_usage_sessions_started_at']
+    (started_at, account_id) [name: 'ix_usage_sessions_time_account']
+  }
+
+  Note: 'Restricciones CHECK: duration_seconds > 0'
+}
+
 // Relaciones físicas (muchos a uno).
 Ref: admin_sessions.admin_id > admin_users.id
 Ref: admin_invitations.admin_id > admin_users.id [delete: cascade]
@@ -763,36 +872,19 @@ Ref: admin_password_resets.admin_id > admin_users.id [delete: cascade]
 Ref: admin_mfa_recoveries.admin_id > admin_users.id [delete: cascade]
 Ref: mfa_recovery_emails.recipient_id > admin_users.id [delete: cascade]
 Ref: mfa_recovery_emails.recovery_id > admin_mfa_recoveries.id [delete: cascade]
+Ref: app_preview_access.user_id > app_accounts.id
 Ref: app_memberships.patient_id > app_patients.id [delete: restrict]
 Ref: app_memberships.user_id > app_accounts.id [delete: restrict]
+Ref: app_preview_invitations.accepted_user_id > app_accounts.id
+Ref: app_preview_invitations.inviter_id > app_accounts.id
+Ref: app_preview_invitations.patient_id > app_patients.id
 Ref: feature_usage_window.feature_key > features.feature_key
 Ref: ops_incident_emails.incident_id > ops_incidents.id [delete: cascade]
 Ref: support_tickets.assigned_to > admin_users.id
+Ref: support_ticket_surveys.ticket_id > support_tickets.id
 Ref: support_ticket_replies.ticket_id > support_tickets.id
 Ref: payment_subscriptions.user_id > app_accounts.id
 Ref: payment_charges.subscription_id > payment_subscriptions.id
 Ref: analytics_activity.account_id > analytics_accounts.id
 Ref: analytics_payments.account_id > analytics_accounts.id
-
-// Actividad/adopción compartidas (0022): identidades analíticas, sin acceso móvil.
-Table analytics_usage_accounts {
-  id uuid [pk, not null]
-  profile varchar(12) [not null]
-  created_at timestamptz [not null]
-  data_origin varchar(12) [not null]
-}
-
-Table analytics_usage_sessions {
-  id uuid [pk, not null]
-  account_id uuid [not null]
-  started_at timestamptz [not null]
-  duration_seconds integer [not null]
-  feature_keys jsonb [not null]
-  data_origin varchar(12) [not null]
-  indexes {
-    account_id
-    started_at
-    (started_at, account_id)
-  }
-}
 Ref: analytics_usage_sessions.account_id > analytics_usage_accounts.id

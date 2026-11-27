@@ -66,6 +66,9 @@ async def put_setting(key: str, body: SettingPutIn, request: Request, db: Db,
     s.updated_by = admin.id
     s.updated_by_name = admin.full_name
     s.updated_at = now_utc()
+    if key == 'plan_prices':
+        from app.payment_metrics import synchronize_prices
+        await synchronize_prices(db, request, actor=admin, reason=body.change_note)
     await audit(db, request, "settings.update", "system_setting", None,
                 before=before, after={"key": s.key, "name": s.description or s.key,
                                      "value": s.value, "version": s.version, "note": body.change_note})

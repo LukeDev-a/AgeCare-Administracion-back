@@ -48,6 +48,13 @@ async def test_refresh_processes_data_and_cohorts_preserving_history_then_skips_
         assert after.freshness.status == 'fresh'
         assert await db.scalar(select(func.count()).select_from(AnalyticsAccount)) == accounts
         assert await db.scalar(select(func.max(models.MetricsPlanSnapshot.as_of))) == NOW.date()
+        current = await db.get(models.MetricsDailyUsers, NOW.date())
+        assert current.mrr_clp_eod == await db.scalar(select(func.sum(models.MetricsPlanSnapshot.mrr_clp)).where(
+            models.MetricsPlanSnapshot.as_of == NOW.date()))
+        hourly = (await db.scalars(select(models.MetricsHourlyUsers).where(
+            models.MetricsHourlyUsers.ts_hour >= NOW.replace(hour=3, minute=0)))).all()
+        assert sum(row.signups for row in hourly) == current.signups
+        assert sum(row.cancellations for row in hourly) == current.cancellations
         for day, code, price, mrr in historical:
             stored = await db.scalar(select(models.MetricsPlanSnapshot).where(
                 models.MetricsPlanSnapshot.as_of == day, models.MetricsPlanSnapshot.plan_code == code))
@@ -78,8 +85,27 @@ async def test_new_day_adds_plan_cut_with_new_price_and_keeps_previous_cut(fixtu
         prices = dict((await db.execute(select(models.MetricsPlanSnapshot.as_of, models.MetricsPlanSnapshot.price_clp)
             .where(models.MetricsPlanSnapshot.plan_code == 'gold'))).all())
         assert prices[NOW.date()] == 1000 and prices[tomorrow.date()] == 2500
+        daily = await db.get(models.MetricsDailyUsers, tomorrow.date())
+        assert daily.mrr_clp_eod == await db.scalar(select(func.sum(models.MetricsPlanSnapshot.mrr_clp)).where(
+            models.MetricsPlanSnapshot.as_of == tomorrow.date()))
         marker = await db.get(AnalyticsSource, (jobs.MARKER, 'demo'))
         assert marker.revision == 2
+        await db.commit()
+        early = tomorrow + timedelta(hours=15)  # Día siguiente, antes del lote de las 09h.
+        async with db.begin():
+            gap_day = NOW.date().replace(day=1)
+            await db.delete(await db.get(models.MetricsDailyUsers, gap_day))
+            await db.flush()
+            result = await jobs.refresh_demo(db, early)
+        assert result['day'] == tomorrow.date().isoformat()
+        from scripts.seed_commercial_demo import observed_day
+        source = await db.get(AnalyticsSource, ('daily', 'demo'))
+        assert observed_day(early) == tomorrow.date()
+        from zoneinfo import ZoneInfo
+        assert as_utc(source.available_through).astimezone(ZoneInfo('America/Santiago')).date() == tomorrow.date()
+        restored = await db.get(models.MetricsDailyUsers, gap_day)
+        assert restored.mrr_clp_eod == await db.scalar(select(func.sum(models.MetricsPlanSnapshot.mrr_clp)).where(
+            models.MetricsPlanSnapshot.as_of == gap_day))
 
 
 @pytest.mark.asyncio
@@ -140,3 +166,47 @@ async def test_observed_mode_never_creates_future_observations(monkeypatch):
                 assert as_utc(await db.scalar(select(func.max(column)))) <= NOW
     finally:
         await engine.dispose()
+
+
+def test_generated_revenue_matches_plans_and_churn_uses_month_opening():
+    from scripts.seed_commercial_demo import dataset, END
+    daily, _, _, _, plans = dataset(NOW)
+    by_day = {row['day']: row for row in daily}
+    for day in {row['as_of'] for row in plans}:
+        cut = [row for row in plans if row['as_of'] == day]
+        assert sum(row['mrr_clp'] for row in cut) == by_day[day]['mrr_clp_eod']
+        assert sum(row['users'] for row in cut) == by_day[day]['active_users_eod']
+    month = [row for row in daily if row['day'].month == 11 and row['day'] <= NOW.date()]
+    opening = by_day[NOW.date().replace(day=1) - timedelta(days=1)]['active_users_eod']
+    expected_rate = round(sum(row['cancellations'] for row in month) / opening, 4)
+    assert all(row['monthly_churn'] == expected_rate for row in plans if row['as_of'] == NOW.date())
+    assert expected_rate > round(month[-1]['cancellations'] / month[-1]['active_users_eod'], 4)
+    assert max(by_day) == END == NOW.date().replace(month=12, day=24)
+
+
+@pytest.mark.asyncio
+async def test_refresh_recognizes_legacy_formulas_without_changing_saved_prices(fixture_factory):
+    async with fixture_factory() as db:
+        daily = (await db.scalars(select(models.MetricsDailyUsers))).all()
+        by_day = {row.day: row for row in daily}
+        for row in daily:
+            row.mrr_clp_eod = row.paying_users_eod * 3680
+        cuts = (await db.scalars(select(models.MetricsPlanSnapshot))).all()
+        for row in cuts:
+            day = by_day[row.as_of]
+            row.monthly_churn = round(day.cancellations / day.active_users_eod, 4)
+            if row.plan_code == 'gold':
+                row.price_clp = 2300
+                row.mrr_clp = row.users * 2300
+        await db.commit()
+        async with db.begin():
+            await jobs.refresh_demo(db, NOW)
+        old_cut = [row for row in cuts if row.as_of == OLD.date()]
+        assert by_day[OLD.date()].mrr_clp_eod == sum(row.mrr_clp for row in old_cut)
+        assert next(row for row in old_cut if row.plan_code == 'gold').price_clp == 2300
+        assert old_cut[0].monthly_churn > 0.0004
+        await db.commit()
+        # Repetir no cambia las cifras corregidas ni vuelve a la fórmula anterior.
+        async with db.begin():
+            await jobs.refresh_demo(db, NOW + timedelta(hours=1))
+        assert by_day[OLD.date()].mrr_clp_eod == sum(row.mrr_clp for row in old_cut)

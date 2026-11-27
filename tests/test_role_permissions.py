@@ -59,6 +59,10 @@ async def business_snapshot():
 async def test_protected_reads_without_valid_session_return_401(client, headers):
     for path in READ_ROLES:
         response = await client.get(BASE + path, headers=headers)
+        if path == '/marketplace/products' and not headers:
+            assert response.status_code == 200
+            assert all(row['status'] == 'published' for row in response.json()['items'])
+            continue
         assert response.status_code == 401, (path, response.text)
 
 

@@ -54,3 +54,19 @@ def require(module: str, write: bool = False):
 def permissions_for(role: AdminRole) -> list[str]:
     """Módulos accesibles (lectura) para un rol; alimenta el menú de la consola."""
     return sorted(m for m, roles in READ.items() if role in roles)
+
+
+def catalog_reader(module: str):
+    """Anonymous catalog reads use a published-only projection in the route.
+
+    An Authorization header must still pass normal session and role checks;
+    invalid or insufficient credentials never silently become anonymous.
+    """
+    async def checker(request: Request, db: Db) -> models.AdminUser | None:
+        if 'authorization' not in request.headers:
+            return None
+        admin = await get_current_admin(request, db)
+        if AdminRole(admin.role) not in READ.get(module, set()):
+            raise forbidden()
+        return admin
+    return Depends(checker)

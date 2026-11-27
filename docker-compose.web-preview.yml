@@ -1,0 +1,16 @@
+# Vista web local. Solo envía invitaciones solicitadas desde el círculo de cuidado.
+services:
+  api:
+    environment:
+      ADMIN_ALLOWS_ORIGINS: "http://localhost:5173,http://localhost:3000,http://localhost:8080,http://127.0.0.1:8080"
+      ADMIN_SEED_DEMO_ENABLED: "false"
+      ADMIN_BOOTSTRAP_DEV_ACCOUNTS: "false"
+      ADMIN_COMMERCIAL_WORKER_ENABLED: "true"
+      ADMIN_COMMERCIAL_DEMO_REFRESH_ENABLED: "true"
+      ADMIN_USAGE_DEMO_REFRESH_ENABLED: "true"
+      ADMIN_DAILY_ACCOUNT_GROWTH_ENABLED: "true"
+      ADMIN_APP_PREVIEW_ENABLED: "true"
+      ADMIN_APP_PREVIEW_INVITE_WORKER_ENABLED: "true"
+      ADMIN_APP_PREVIEW_WEB_URL: "http://localhost:8080"
+      ADMIN_CONTENT_WORKER_ENABLED: "false"
+      ADMIN_MAIL_WORKER_ENABLED: "false"

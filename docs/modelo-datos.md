@@ -1,5 +1,17 @@
 # Modelo de datos para dbdiagram.io
 
+## Ampliación de acceso a una ficha existente — 27nov2026
+
+DBML regenerado desde los modelos: **49 tablas, 482 columnas y 24 claves foráneas**. La migración0025 añade app_preview_invitations, relacionada con paciente, familiar invitante y cuenta aceptante. Conserva el directorio y todos los pagos; el acceso independiente del adulto usa app_preview_access de0024. Cola cifrada y token de un uso/48horas, sin contraseñas en la invitación. Véase cuentas-app-local.md. Las cifras de secciones anteriores son históricas.
+
+## Actualización del 26 de noviembre de 2026
+
+El DBML contiene **48 tablas, 468 columnas y 21 claves foráneas**. La migración0024 incorpora `app_preview_access`, con una relación uno a uno a `app_accounts`, hash de contraseña, hash y vigencia de sesión e intentos de acceso. Solo las cuentas registradas desde el recorrido local reciben ese acceso; las identidades previas se conservan sin credenciales nuevas. Directorio, suscripciones y cobros reutilizan sus tablas. Véase [cuenta y plan desde la app local](cuentas-app-local.md); no representa autenticación móvil de producción ni una pasarela de pago.
+
+## Actualización del 24 de noviembre de 2026
+
+El DBML actual contiene **47 tablas, 461 columnas y 20 claves foráneas**. La migración0023 incorpora `support_ticket_surveys`, relacionada de forma única con `support_tickets`: hash del enlace, vigencia, revocación, respuesta, resolución declarada y cola de correo cifrada. Conserva `csat_score`/`csat_comment` en el ticket y todas las valoraciones anteriores. Véase [encuestas de soporte](encuestas-soporte.md). El archivo también incorpora las observaciones operativas y las sesiones de actividad de0021/0022; las cifras históricas de abajo corresponden a versiones anteriores.
+
 ## Ampliación de actividad/adopción — 19nov2026
 
 Migración0022 añade `analytics_usage_accounts` (4columnas) y `analytics_usage_sessions` (6columnas), con FK de sesión a cuenta analítica, para la demostración compartida de actividad/adopción. No son cuentas de login ni del directorio y no se relacionan con pagos. El DBML incorpora estas dos tablas y su relación; las cifras de la entrega histórica del17nov de abajo no incluyen esta ampliación ni ops_observations de0021. Reglas/horizonte y evidencia local en [actividad-adopcion-diaria.md](actividad-adopcion-diaria.md).

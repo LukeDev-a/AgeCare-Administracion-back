@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from app import models
 from app.audit import audit
-from app.deps import Db, require
+from app.deps import Db, require, catalog_reader
 from app.enums import ContentStatus, ContentType, AdminRole
 from app.errors import conflict, forbidden, invalid, not_found
 from app.config import get_settings
@@ -251,19 +251,43 @@ async def retry_audio(item_id: UUID, request: Request, db: Db,
     return await _saved(db, item)
 
 
-@router.get('/items/{item_id}/audio', dependencies=[require('content')])
-async def get_audio(item_id: UUID, db: Db):
+@router.get('/items/{item_id}/audio')
+async def get_audio(item_id: UUID, db: Db,
+                    admin: models.AdminUser | None = catalog_reader('content')):
     item = await _get(db, item_id)
+    if admin is None and (item.status != 'published' or not editorial_ready(item)):
+        raise not_found()
     if not current_audio(item):
         raise conflict('TTS_PENDING', 'El audio vigente no está disponible.')
     return FileResponse(Path(get_settings().content_audio_dir) / item.audio_file,
         media_type='audio/wav', headers={'Cache-Control': 'no-store'})
 
 
-@router.get('/feed', dependencies=[require('content')])
-async def integration_feed(db: Db, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100)):
-    # Contrato protegido de referencia para el equipo móvil; no es feed público.
+@router.get('/feed')
+async def integration_feed(db: Db, response: Response, page: int = Query(1, ge=1),
+                           page_size: int = Query(25, ge=1, le=100),
+                           admin: models.AdminUser | None = catalog_reader('content')):
+    response.headers['Cache-Control'] = 'no-store'
     statement = select(models.ContentItem).where(models.ContentItem.deleted_at.is_(None),
         models.ContentItem.status == 'published').order_by(models.ContentItem.published_at.desc())
     rows = (await db.scalars(statement.offset((page - 1) * page_size).limit(page_size))).all()
-    return {'items': [_out(row) for row in rows if editorial_ready(row)], 'page': page, 'page_size': page_size}
+    items = []
+    for row in rows:
+        if not editorial_ready(row):
+            continue
+        if admin is not None:
+            items.append(_out(row))
+            continue
+        provenance = row.provenance or {}
+        audio = current_audio(row)
+        items.append({'id': row.id, 'type': row.type, 'title': row.title, 'body': row.body,
+                      'tags': row.tags or [], 'published_at': row.published_at,
+                      'audio_available': audio,
+                      'audio_url': f'/api/v1/admin/content/items/{row.id}/audio' if audio else None,
+                      'attribution': provenance.get('author') or provenance.get('source'),
+                      'source_name': provenance.get('source'),
+                      'source_url': provenance.get('url'),
+                      'license': provenance.get('license'),
+                      'license_url': provenance.get('license_url'),
+                      'changes': provenance.get('changes')})
+    return {'items': items, 'page': page, 'page_size': page_size, 'has_more': len(rows) == page_size}

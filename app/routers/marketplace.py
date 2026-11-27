@@ -1,14 +1,14 @@
 """Sección 10 — Catálogos del marketplace."""
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import func, select
 
 from app import models
 from app.audit import audit
-from app.deps import Db, require
+from app.deps import Db, require, catalog_reader
 from app.enums import CaregiverStatus, ContentStatus, WRITE
-from app.errors import conflict, invalid, not_found
+from app.errors import conflict, invalid, not_found, forbidden
 from app.schemas.common import Page
 from app.schemas.operation import (CaregiverOut, CaregiverPatchIn, ProductCreateIn, ProductOut,
                                    ProductPatchIn)
@@ -83,14 +83,21 @@ async def patch_caregiver(caregiver_id: UUID, body: CaregiverPatchIn, request: R
 
 
 # ---------- 10.3 Listar artículos ----------
-@router.get("/products", response_model=Page[ProductOut], dependencies=[require("marketplace")])
+@router.get("/products", response_model=Page[ProductOut])
 async def list_products(db: Db,
+                        response: Response,
                         category: str | None = None,
                         status_f: ContentStatus | None = Query(default=None, alias="status"),
                         q: str | None = Query(default=None, max_length=120),
                         page: int = Query(default=1, ge=1),
-                        page_size: int = Query(default=25, ge=1, le=100)):
+                        page_size: int = Query(default=25, ge=1, le=100),
+                        admin: models.AdminUser | None = catalog_reader('marketplace')):
+    response.headers['Cache-Control'] = 'no-store'
     stmt = select(models.Product)
+    if admin is None:
+        if status_f is not None and status_f != ContentStatus.published:
+            raise forbidden()
+        stmt = stmt.where(models.Product.status == ContentStatus.published)
     if category:
         stmt = stmt.where(models.Product.category.ilike(f"%{category}%"))
     if status_f:

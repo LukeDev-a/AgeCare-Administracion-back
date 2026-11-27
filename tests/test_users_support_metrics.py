@@ -57,7 +57,7 @@ async def test_existing_parameter_limits_and_categories_contract(client, analyst
     for days in (0, 366):
         assert (await client.get(BASE+'/support/tickets/by-category', params={'days': days}, headers=analyst_headers)).status_code == 422
 
-async def test_empty_support_keeps_csat_null_and_documents_response_zero():
+async def test_empty_support_keeps_csat_response_and_historical_delta_null():
     engine = create_async_engine('sqlite+aiosqlite://')
     async with engine.begin() as conn:
         await conn.run_sync(database.Base.metadata.create_all)
@@ -65,8 +65,8 @@ async def test_empty_support_keeps_csat_null_and_documents_response_zero():
         result = await support_summary(db)
         assert result.csat_avg is None and result.csat_count == 0
         assert result.open == result.in_progress == result.waiting_user == result.resolved_30d == 0
-        assert result.first_response_hours_avg == 0.0  # contrato vigente; no distingue ausencia
-        assert result.deltas.open_wow == 6  # aproximación existente, no mostrarla como histórico
+        assert result.first_response_hours_avg is None
+        assert result.deltas.open_wow is None
     await engine.dispose()
 
 async def test_week_ranges_cross_month_year_and_use_santiago_calendar(monkeypatch):

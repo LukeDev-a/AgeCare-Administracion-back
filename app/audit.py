@@ -1,5 +1,6 @@
 """Eventos explícitos de negocio, autenticación y lectura sensible; nunca clics."""
 from uuid import UUID
+from datetime import datetime
 
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,11 +12,23 @@ SENSITIVE_KEYS = {"password", "password_hash", "mfa_secret", "refresh_hash", "to
                   "cookie", "secret", "api_key", "recovery_code", "recovery_codes",
                   "recovery_hashes", "enrollment_token", "secret_encrypted", "payload_encrypted", "email_encrypted", "token_hash"}
 SENSITIVE_KEYS |= {"smtp_password", "brevo_api_key", "gemini_api_key", "encryption_key", "jwt_secret",
+                   "session_hash",
+                   "session_hash",
                    "totp", "otp", "mfa_qr", "qr_code", "qr_data_url", "otpauth_uri",
                    "client_secret", "invitation_token", "reset_token"}
 
 # Una consulta, un clic o la gestión técnica de una sesión no son cambios de negocio.
 BUSINESS_ACTIONS = {
+    'app_preview.invite': ('Invitó al adulto mayor a habilitar su acceso', 'Usuarios y pacientes'),
+    'app_preview.accept_invite': ('Activó el acceso del adulto mayor desde una invitación', 'Usuarios y pacientes'),
+    'app_preview.patient_create': ('Agregó una ficha de adulto mayor desde la app local', 'Usuarios y pacientes'),
+    'app_preview.register': ('Creó una cuenta desde la app local', 'Usuarios y pacientes'),
+    'app_preview.subscribe': ('Registró un plan desde la app local', 'Pagos y suscripciones'),
+    'metrics.growth_prepare': ('Preparó las altas diarias de presentación', 'Uso comercial'),
+    'metrics.growth_batch': ('Registró el lote diario de cuentas y planes', 'Uso comercial'),
+    'metrics.unified_prepare': ('Unificó las fuentes de los indicadores de analítica', 'Uso comercial'),
+    'metrics.linked_cohort_prepare': ('Preparó el seguimiento vinculado de cuentas y suscripciones', 'Uso comercial'),
+    'payments.reprice': ('Actualizó el precio de renovación de una suscripción', 'Pagos y suscripciones'),
     'payments.initialize': ('Preparó suscripciones y cobros de presentación', 'Pagos y suscripciones'),
     'payments.cancel': ('Canceló la renovación de una suscripción', 'Pagos y suscripciones'),
     'payments.extend': ('Extendió el acceso de una suscripción', 'Pagos y suscripciones'),
@@ -30,6 +43,8 @@ BUSINESS_ACTIONS = {
     "ticket.create": ("Creó un ticket", "Soporte"),
     "ticket.update": ("Modificó un ticket", "Soporte"),
     "ticket.reply": ("Respondió un ticket", "Soporte"),
+    'ticket.survey_request': ('Solicitó enviar la encuesta de soporte', 'Soporte'),
+    'ticket.survey_answer': ('Recibió una encuesta de soporte', 'Soporte'),
     "content.create": ("Creó contenido", "Contenido"),
     "content.update": ("Modificó contenido", "Contenido"),
     "content.publish": ("Publicó contenido", "Contenido"),
@@ -98,13 +113,15 @@ async def audit(db: AsyncSession, request: Request, action: str,
                 entity_type: str | None = None, entity_id: UUID | None = None,
                 before: dict | None = None, after: dict | None = None,
                 actor: models.AdminUser | None = None,
-                metadata: dict | None = None, record_id: UUID | None = None) -> None:
+                metadata: dict | None = None, record_id: UUID | None = None,
+                occurred_at: datetime | None = None) -> None:
     allowed_method = (request.method == "GET" if action in SENSITIVE_READ_ACTIONS
                       else request.method in {"POST", "PUT", "PATCH", "DELETE"})
     if action not in AUDIT_ACTIONS or not allowed_method:
         return
     actor = actor or getattr(request.state, "actor", None)
     db.add(models.AuditLog(
+        **({'created_at': occurred_at} if occurred_at is not None else {}),
         id=record_id, actor_id=actor.id if actor else None,
         actor_name=actor.full_name if actor else None, actor_role=actor.role if actor else None,
         action=action, entity_type=entity_type, entity_id=entity_id,

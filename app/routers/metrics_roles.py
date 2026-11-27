@@ -45,8 +45,12 @@ async def weekly_active(db: Db, weeks: int = Query(default=8)):
     await lock_usage_read(db)
     if not 2 <= weeks <= 26:
         raise invalid("INVALID_RANGE", "El número de semanas debe estar entre 2 y 26.")
+    through = await data_through(db)
+    query = select(models.RoleWeeklyActive.week_start).distinct()
+    if through:
+        query = query.where(models.RoleWeeklyActive.week_start <= through)
     week_starts = (await db.execute(
-        select(models.RoleWeeklyActive.week_start).distinct()
+        query
         .order_by(models.RoleWeeklyActive.week_start.desc()).limit(weeks))).scalars().all()
     week_starts = sorted(week_starts)
     rows = (await db.execute(select(models.RoleWeeklyActive)

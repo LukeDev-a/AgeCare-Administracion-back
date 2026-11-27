@@ -13,6 +13,8 @@ from app.security import as_utc, now_utc
 from app.schemas.metrics import FreshnessOut, SourceFreshness, FunnelStage, FunnelOut, CohortOption
 from app.errors import invalid, not_found
 
+COMMERCIAL_DEMO_START = date(2026, 8, 29)
+
 VALID_ACTIONS = {
     'elder': {'message_sent', 'mood_recorded', 'game_started', 'entertainment_played'},
     'family': {'elder_status_viewed', 'alert_detail_viewed', 'care_coordination_recorded'},
@@ -90,6 +92,10 @@ def calculate(accounts, activities, payments, sources, now=None):
 
 async def cohort_funnel(db, month=None, now=None):
     now = now or now_utc()
+    from app.linked_cohorts import linked_funnel
+    linked = await linked_funnel(db, month, now)
+    if linked is not None:
+        return linked
     if month:
         try:
             parsed = date.fromisoformat(month + '-01')

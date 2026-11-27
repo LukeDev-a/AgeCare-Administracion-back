@@ -82,16 +82,19 @@ async def insert_chunks(db, model, rows):
         await db.execute(model.__table__.insert(), rows[offset:offset+500])
 
 
-async def aggregates(db, through, features, computed_at=None):
+async def aggregates(db, through, features, computed_at=None, *, account_ids=None):
     end = local_start(through + timedelta(days=1))
     calculated = computed_at or now_utc()
     # 26 semanas visibles y las ventanas 7/30/90 quedan dentro del mismo historial.
     since = local_start(through - timedelta(days=188))
-    rows = (await db.execute(select(UsageSession.account_id, UsageAccount.profile,
+    query = (select(UsageSession.account_id, UsageAccount.profile,
         UsageSession.started_at, UsageSession.duration_seconds, UsageSession.feature_keys)
         .join(UsageAccount, UsageAccount.id == UsageSession.account_id)
         .where(UsageSession.data_origin == 'demo', UsageAccount.data_origin == 'demo',
-               UsageSession.started_at >= since, UsageSession.started_at < end))).all()
+               UsageSession.started_at >= since, UsageSession.started_at < end))
+    if account_ids is not None:
+        query = query.where(UsageAccount.id.in_(account_ids))
+    rows = (await db.execute(query)).all()
     by_role = {role: [] for role in ROLES}
     for row in rows:
         by_role[row.profile].append(row)
@@ -149,6 +152,9 @@ async def refresh_usage(db, now=None, *, prepare=False):
     settings = get_settings()
     if settings.environment != 'dev' or (not prepare and not settings.usage_demo_refresh_enabled):
         return {'status':'disabled'}
+    from app.unified_analytics import enabled, refresh_unified
+    if await enabled(db):
+        return await refresh_unified(db, now)
     now = as_utc(now or now_utc())
     # Día completo anterior: nunca se publican sesiones futuras del día en curso.
     through = min(now.astimezone(ZONE).date()-timedelta(days=1), END)
@@ -190,6 +196,10 @@ async def refresh_usage(db, now=None, *, prepare=False):
 
 
 async def data_through(db):
+    from app.unified_analytics import enabled
+    unified = await enabled(db)
+    if unified:
+        return as_utc(unified.available_through).astimezone(ZONE).date()-timedelta(days=1)
     marker = await db.get(AnalyticsSource,(MARKER,'demo'))
     return as_utc(marker.available_through).astimezone(ZONE).date()-timedelta(days=1) if marker else None
 

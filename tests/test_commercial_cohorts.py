@@ -199,3 +199,36 @@ async def test_plan_snapshot_keeps_zero_price_and_no_zero_denominator(db):
     assert response.as_of == date(2026, 10, 1)
     assert response.plans[0].price_clp == 0 and response.plans[0].share is None
     assert response.totals.monthly_churn is None
+
+
+@pytest.mark.asyncio
+async def test_preloaded_days_and_plans_wait_for_source_coverage(db, monkeypatch):
+    from app.models import MetricsPlanSnapshot
+    from app.routers.metrics_commercial import plans
+    monkeypatch.setattr('app.routers.metrics_commercial.business_today', lambda: date(2026, 10, 27))
+    monkeypatch.setattr('app.periods.business_today', lambda: date(2026, 10, 27))
+    for name in ('daily', 'plans'):
+        db.add(AnalyticsSource(name=name, data_origin='demo', available_through=NOW, updated_at=NOW))
+    for day in (date(2026, 10, 26), date(2026, 10, 27), date(2026, 10, 28)):
+        db.add(MetricsDailyUsers(day=day, signups=10, cancellations=1, downloads=20,
+            active_users_eod=100, paying_users_eod=10, mrr_clp_eod=10000, data_origin='demo', computed_at=NOW))
+        db.add(MetricsPlanSnapshot(as_of=day, plan_code='gold', users=10, price_clp=1000,
+            mrr_clp=10000, monthly_churn=0.01, data_origin='demo', computed_at=NOW))
+    await db.flush()
+    summary = await commercial_summary(db, 'current_month')
+    assert summary.as_of == date(2026, 10, 26)
+    assert (await plans(db)).as_of == summary.as_of
+    chart = await registrations(db, 'today')
+    assert chart.signups == []  # No horas inventadas para completar un día precargado.
+
+
+@pytest.mark.asyncio
+async def test_previous_demo_balance_is_not_compared_with_current_dataset(db):
+    from app.routers.metrics_commercial import latest_row
+    db.add(AnalyticsSource(name='commercial_demo_refresh', data_origin='demo', available_through=NOW, updated_at=NOW))
+    db.add(MetricsDailyUsers(day=date(2026, 8, 28), signups=10, cancellations=1, downloads=20,
+        active_users_eod=17072, paying_users_eod=10, mrr_clp_eod=10000, data_origin='demo', computed_at=NOW))
+    await db.flush()
+    assert await latest_row(db, date(2026, 8, 28)) is None
+    # El historial se conserva físicamente; no se convierte en la nueva base.
+    assert await db.get(MetricsDailyUsers, date(2026, 8, 28)) is not None

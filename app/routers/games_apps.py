@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional
@@ -75,14 +75,16 @@ async def list_games_apps(
     result = await db.execute(stmt.order_by(GameApp.created_at.desc()))
     return [game_out(item, request) for item in result.scalars().all()]
 
-# --- NUEVA RUTA PARA SOLUCIONAR EL ERROR 405 ---
-@router.get("/active", response_model=List[GameAppOut])
+# Catálogo público existente de juegos activos.
+@router.get("/active", response_model=List[GameAppOut],
+            response_model_exclude={'__all__': {'created_by', 'created_by_name'}})
 async def list_active_games_apps(
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     item_type: Optional[str] = Query(None),
-    #current_admin = Depends(get_current_admin)
 ):
+    response.headers['Cache-Control'] = 'no-store'
     stmt = select(GameApp).where(GameApp.is_active.is_(True), GameApp.deleted_at.is_(None))
     if item_type:
         stmt = stmt.where(GameApp.item_type == item_type)

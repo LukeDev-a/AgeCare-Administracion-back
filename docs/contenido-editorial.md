@@ -95,7 +95,7 @@ PostgreSQL usa locks de jobs y objetos; SKIP LOCKED y versiones evitan procesami
 
 ## Contrato para consola y equipo móvil
 
-Todas las rutas siguientes usan `/api/v1/admin/content`. Consulta/escritura admin/editor; DELETE solo admin. No son rutas públicas para pacientes ni se deben entregar credenciales administrativas al móvil. El equipo móvil incorporará las reglas a su API con autorización de pacientes propia; su validación queda conjunta y separada.
+Todas las rutas siguientes usan `/api/v1/admin/content`. Consulta administrativa/escritura admin/editor; DELETE solo admin. Por acuerdo del 19nov2026, GET /feed y GET /items/{id}/audio permiten consulta anónima exclusivamente del contenido publicado con aprobación y procedencia vigentes. No se entregan credenciales administrativas al móvil. Una cabecera Authorization presente exige sesión y rol válidos, sin caída a consulta anónima. Las demás rutas conservan su protección.
 
 | Método / ruta | Función |
 |---|---|
@@ -115,7 +115,7 @@ Todas las rutas siguientes usan `/api/v1/admin/content`. Consulta/escritura admi
 | POST /candidates/{id}/draft | title/body/tags; un solo borrador por candidato. |
 | GET /jobs | Últimos 50 trabajos: estados, intentos, inicio/fin, resultados y errores sin secretos. |
 | GET /runtime | Estado de habilitación sin secretos. |
-| GET /feed | Proyección protegida de referencia: published, no eliminados y aprobados. El equipo móvil debe adaptar permisos y contrato, incluyendo créditos/audio vigente y retiro. |
+| GET /feed | Sin sesión: proyección pública de published no eliminados y aprobados, con créditos/audio vigente y sin diagnósticos ni responsables internos. Con sesión autorizada: contrato administrativo anterior. has_more indica continuación. |
 
 Estados de contenido se mantienen draft/published/archived; la programación es una fecha, no otro enum. Estados técnicos separados pending/queued/waiting_quota/failed/ready; candidatos además adapted/needs_review/discarded/drafted. Cuando la publicación espera falta de aprobación, la UI muestra texto por aprobar; cuando espera audio, muestra condición explícita.
 

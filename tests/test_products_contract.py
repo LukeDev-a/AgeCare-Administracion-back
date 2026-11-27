@@ -105,4 +105,7 @@ async def test_product_filters_and_pagination(client, admin_headers):
     assert len(first['items']) == 2 and len(second['items']) == 1
     assert not {item['id'] for item in first['items']} & {item['id'] for item in second['items']}
     assert (await client.get(BASE, headers=admin_headers, params={**query, 'status': 'published'})).json()['items'] == []
-    assert (await client.get(BASE)).status_code == 401  # Esta ruta sigue siendo administrativa.
+    public = await client.get(BASE)
+    assert public.status_code == 200
+    assert all(row['status'] == 'published' for row in public.json()['items'])
+    assert (await client.get(BASE, headers={'Authorization': 'Bearer invalid'})).status_code == 401

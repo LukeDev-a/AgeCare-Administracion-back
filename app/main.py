@@ -15,6 +15,8 @@ async def lifespan(app):
     worker = asyncio.create_task(mail_worker()) if get_settings().mail_worker_enabled else None
     from app.incident_mail import incident_mail_worker
     incident_worker = asyncio.create_task(incident_mail_worker()) if get_settings().mail_worker_enabled else None
+    from app.ticket_surveys import survey_mail_worker
+    survey_worker = asyncio.create_task(survey_mail_worker()) if get_settings().mail_worker_enabled else None
     from app.password_reset import password_reset_worker
     reset_worker = asyncio.create_task(password_reset_worker()) if get_settings().mail_worker_enabled else None
     from app.mfa_recovery import recovery_mail_worker
@@ -29,9 +31,20 @@ async def lifespan(app):
     ops_worker = asyncio.create_task(ops_monitor_worker()) if get_settings().ops_monitor_enabled else None
     from app.usage_demo import usage_worker
     usage_task = asyncio.create_task(usage_worker()) if get_settings().usage_demo_refresh_enabled and get_settings().environment == 'dev' else None
+    from app.preview_invitations import worker as app_invite_worker
+    app_invite_task=asyncio.create_task(app_invite_worker()) if (get_settings().app_preview_enabled
+        and get_settings().app_preview_invite_worker_enabled and get_settings().environment=='dev') else None
     try:
         yield
     finally:
+        if app_invite_task:
+            app_invite_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await app_invite_task
+        if survey_worker:
+            survey_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await survey_worker
         if usage_task:
             usage_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -133,6 +146,8 @@ api.include_router(end_users.router)
 from app.routers import payments
 api.include_router(payments.router)
 app.include_router(api)
+from app.routers import app_preview
+app.include_router(app_preview.router)
 
 
 @app.get("/health", tags=["Salud"])

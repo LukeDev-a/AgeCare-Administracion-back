@@ -36,6 +36,8 @@ class CommercialDeltas(BaseModel):
 
 
 class CommercialSummaryOut(CommercialMetadata):
+    registered_users: int | None = None
+    inactive_users: int | None = None
     period: PeriodOut
     downloads: int | None
     new_users: int | None
@@ -76,7 +78,7 @@ class PlanRow(BaseModel):
     share: float | None
     price_clp: int | None
     mrr_clp: int
-    monthly_churn: float
+    monthly_churn: float | None
 
 
 class PlanTotals(BaseModel):
@@ -109,6 +111,7 @@ class CohortOption(BaseModel):
     provisional: bool
 
 class FunnelOut(CommercialMetadata):
+    cohort_source: str | None = None
     as_of: date | None
     stages: list[FunnelStage]
     computed_at: datetime | None

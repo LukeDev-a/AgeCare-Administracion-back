@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     commercial_worker_enabled: bool = True  # solo cálculo local; sin proveedores externos
     commercial_demo_refresh_enabled: bool = False  # generación demo explícita, solo dev
     usage_demo_refresh_enabled: bool = False  # actividad/adopción coherentes hasta 24dic2026
+    daily_account_growth_enabled: bool = False  # requiere preparación explícita;20altas/4planes,26nov–24dic2026
+    app_preview_enabled: bool = False  # registro/plan solo en presentación local; sin pasarela
+    app_preview_invite_worker_enabled: bool = False  # exclusivamente invitaciones de acceso móvil local
+    app_preview_web_url: str = 'http://localhost:8080'
     ops_monitor_enabled: bool = True  # solicitudes naturales y SELECT 1; sin servicios externos
     allows_origins: str
     database_url: str = "postgresql+asyncpg://agecare:agecare@localhost:5432/agecare_admin"

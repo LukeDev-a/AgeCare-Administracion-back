@@ -11,13 +11,13 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app import models
 from app.analytics_models import AnalyticsAccount, AnalyticsActivity, AnalyticsPayment, AnalyticsSource
-from app.commercial_analytics import VALID_ACTIONS
+from app.commercial_analytics import VALID_ACTIONS, COMMERCIAL_DEMO_START
 from app.config import get_settings
 from app.database_urls import normalize_database_url, database_connect_args
 from app.security import as_utc
 
-START = date(2026, 8, 29)
-END = date(2026, 12, 31)
+START = COMMERCIAL_DEMO_START
+END = date(2026, 12, 24)
 PREFIX = 'commercial-demo-2026-v1-'
 
 
@@ -25,21 +25,40 @@ def identifier(key):
     return uuid5(NAMESPACE_URL, PREFIX + key)
 
 
+def plan_counts(active, paying):
+    gold, platinum = paying * 7 // 10, paying * 2 // 10
+    return {'free': active - paying, 'gold': gold, 'platinum': platinum,
+            'provider': paying - gold - platinum}
+
+
+def observed_day(now):
+    """El lote ficticio de cuentas se crea a las 09h y se consolida a las 10h."""
+    local = as_utc(now).astimezone(ZoneInfo('America/Santiago'))
+    return local.date() - timedelta(days=local.hour < 10)
+
+
 def dataset(now, plan_prices=None):
     zone = ZoneInfo('America/Santiago')
-    today = now.astimezone(zone).date()
+    today = observed_day(now)
     daily, accounts, activity, payments, plans = [], [], [], [], []
     active, paying = 18500, 1450
+    month_opening, month_cancellations = active, 0
+    prices = plan_prices or {'gold': 1000, 'platinum': 10000, 'provider': 5000}
     day = START
     while day <= END:
         index = (day - START).days
         signups = 85 + (index * 17 % 67) + (day.month - 8) * 16
         cancellations = 7 + index * 7 % 18
+        if day.day == 1:
+            month_opening, month_cancellations = active, 0
+        month_cancellations += cancellations
         active += signups - cancellations
         paying += signups // 9 - cancellations // 4
+        counts = plan_counts(active, paying)
         daily.append(dict(day=day, data_origin='demo', signups=signups, cancellations=cancellations,
             downloads=signups * 2 + index % 45, active_users_eod=active,
-            paying_users_eod=paying, mrr_clp_eod=paying * 3680, computed_at=now))
+            paying_users_eod=paying,
+            mrr_clp_eod=sum(counts[code] * prices[code] for code in counts if code != 'free'), computed_at=now))
         created = datetime.combine(day, time(9), tzinfo=zone).astimezone(timezone.utc)
         for number in range(signups):
             key = f'{day}-{number}'
@@ -57,14 +76,12 @@ def dataset(now, plan_prices=None):
                     amount_minor=1000 if number % 2 else 10000, successful=number % 11 != 0,
                     subscription_active=True, occurred_at=created + timedelta(days=8 + number % 7)))
         if day <= today and (day.day == 1 or day == today or (day + timedelta(days=1)).month != day.month):
-            gold, platinum = paying * 7 // 10, paying * 2 // 10
-            for code, users, price in [('free', active - paying, None), ('gold', gold, 1000),
-                ('platinum', platinum, 10000), ('provider', paying - gold - platinum, 5000)]:
-                if plan_prices is not None and code != 'free':
-                    price = plan_prices[code]
+            for code, users in counts.items():
+                price = None if code == 'free' else prices[code]
                 plans.append(dict(id=identifier(f'plan-{day}-{code}'), data_origin='demo', as_of=day,
                     plan_code=code, users=users, price_clp=price, mrr_clp=users * (price or 0),
-                    monthly_churn=round(cancellations / active, 4), computed_at=now))
+                    # Reparto proporcional ficticio: misma tasa por plan, mes a la fecha.
+                    monthly_churn=round(month_cancellations / month_opening, 4), computed_at=now))
         day += timedelta(days=1)
     return daily, accounts, activity, payments, plans
 
@@ -72,7 +89,7 @@ def dataset(now, plan_prices=None):
 async def load_demo(db, now, *, observed_only=False, plan_prices=None):
     daily, accounts, activity, payments, plans = dataset(now, plan_prices)
     if observed_only:
-        today = now.astimezone(ZoneInfo('America/Santiago')).date()
+        today = observed_day(now)
         daily = [row for row in daily if row['day'] <= today]
         accounts = [row for row in accounts if row['created_at'] <= now]
         activity = [row for row in activity if row['occurred_at'] <= now]
@@ -101,10 +118,15 @@ async def load_demo(db, now, *, observed_only=False, plan_prices=None):
     # Solo horas transcurridas del día actual, sin proyectar la jornada completa.
     start_hour = datetime.combine(today, time.min, tzinfo=zone).astimezone(timezone.utc)
     hourly = []
+    daily_by_day = {row['day']: row for row in daily}
+    day_values = daily_by_day.get(today)
     hour = start_hour
     while hour + timedelta(hours=1) <= now:
+        # Las cuentas del conjunto conocido se crean a las 09h: no inventar otra serie.
+        batch = hour.astimezone(zone).hour == 9 and day_values is not None
         hourly.append(dict(id=identifier('hour-' + hour.isoformat()), data_origin='demo', ts_hour=hour,
-            bucket_minutes=60, signups=3 + hour.hour % 12, cancellations=hour.hour % 3, computed_at=now))
+            bucket_minutes=60, signups=day_values['signups'] if batch else 0,
+            cancellations=day_values['cancellations'] if batch else 0, computed_at=now))
         hour += timedelta(hours=1)
     conflicts = await db.scalar(sa.select(sa.func.count()).select_from(models.MetricsHourlyUsers).where(
         models.MetricsHourlyUsers.ts_hour >= start_hour,
@@ -113,13 +135,28 @@ async def load_demo(db, now, *, observed_only=False, plan_prices=None):
     if conflicts:
         raise ValueError('Hay intervalos horarios ajenos a esta demostración. Se revierte la carga.')
     if hourly:
+        stored = (await db.scalars(sa.select(models.MetricsHourlyUsers).where(
+            models.MetricsHourlyUsers.ts_hour >= start_hour,
+            models.MetricsHourlyUsers.ts_hour < hour))).all()
+        known = {row['ts_hour']: row for row in hourly}
+        for row in stored:
+            stamp = as_utc(row.ts_hour)
+            values = known.get(stamp)
+            if values is None or row.bucket_minutes != 60 or (row.signups, row.cancellations) not in (
+                    (3 + stamp.hour % 12, stamp.hour % 3), (values['signups'], values['cancellations'])):
+                raise ValueError('Hay intervalos horarios modificados; se revierte la carga.')
+            row.signups, row.cancellations = values['signups'], values['cancellations']
+            row.computed_at = now
         await db.execute(insert(models.MetricsHourlyUsers).values(hourly).on_conflict_do_nothing(index_elements=['ts_hour']))
     for name in ('daily', 'plans', 'accounts', 'activity', 'payments', 'hourly'):
+        coverage = now
+        if observed_only and name in ('daily', 'plans') and observed_day(now) < today:
+            coverage = start_hour - timedelta(microseconds=1)
         source = await db.get(AnalyticsSource, (name, 'demo'))
         if source is None:
-            db.add(AnalyticsSource(name=name, data_origin='demo', available_through=now, updated_at=now))
+            db.add(AnalyticsSource(name=name, data_origin='demo', available_through=coverage, updated_at=now))
         else:
-            source.available_through = max(as_utc(source.available_through), now)
+            source.available_through = max(as_utc(source.available_through), coverage)
             source.updated_at = now
             source.revision += 1
     return {'dias': len(daily), 'cuentas': len(accounts), 'acciones': len(activity),

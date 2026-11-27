@@ -2,7 +2,7 @@
 from datetime import timedelta
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import case, func, or_, select
 
 from app import models
@@ -17,6 +17,8 @@ from app.schemas.support import (Assignee, ByCategoryOut, CategoryRow, Csat, Rep
                                  ReplyOut, Requester, SupportDeltas, SupportSummaryOut,
                                  TicketCreateIn, TicketDetailOut, TicketOut, TicketPatchIn, SupportAgentOut)
 from app.security import now_utc
+from app.schemas.support import SurveyAnswerIn, SurveyDeliveryOut, SurveyPublicOut, SurveyTokenIn
+from app.ticket_surveys import available_survey, answer_survey, queue_survey, revoke_survey
 
 router = APIRouter(prefix="/support", tags=["Soporte"])
 
@@ -65,14 +67,16 @@ async def support_summary(db: Db):
                                  .where(models.Ticket.status == status))).scalar_one()
 
     resolved_30 = (await db.execute(select(func.count()).select_from(models.Ticket)
-                                    .where(models.Ticket.resolved_at >= d30))).scalar_one()
+                                    .where(models.Ticket.resolved_at >= d30, models.Ticket.resolved_at <= now))).scalar_one()
     resolved_prev = (await db.execute(select(func.count()).select_from(models.Ticket)
-                                      .where(models.Ticket.resolved_at.between(d60, d30)))).scalar_one()
+                                      .where(models.Ticket.resolved_at >= d60, models.Ticket.resolved_at < d30))).scalar_one()
 
     async def avg_first_response(since, until) -> float | None:
         rows = (await db.execute(select(models.Ticket.created_at, models.Ticket.first_response_at)
                                  .where(models.Ticket.first_response_at.isnot(None),
-                                        models.Ticket.created_at.between(since, until)))).all()
+                                        models.Ticket.first_response_at <= now,
+                                        models.Ticket.first_response_at >= models.Ticket.created_at,
+                                        models.Ticket.created_at >= since, models.Ticket.created_at < until))).all()
         if not rows:
             return None
         secs = [(fr - cr).total_seconds() for cr, fr in rows]
@@ -84,22 +88,21 @@ async def support_summary(db: Db):
     csat_q = (await db.execute(select(func.avg(models.Ticket.csat_score),
                                       func.count(models.Ticket.csat_score))
                                .where(models.Ticket.csat_score.isnot(None),
-                                      models.Ticket.resolved_at >= d30))).one()
+                                      models.Ticket.resolved_at >= d30, models.Ticket.resolved_at <= now))).one()
     open_now = await count_status(TicketStatus.open)
-    week_ago_open = open_now - 6  # aproximación demo: el histórico real saldría de support_metrics_daily
 
     return SupportSummaryOut(
         open=open_now,
         in_progress=await count_status(TicketStatus.in_progress),
         waiting_user=await count_status(TicketStatus.waiting_user),
         resolved_30d=resolved_30,
-        first_response_hours_avg=fr_now or 0.0,
+        first_response_hours_avg=fr_now,
         csat_avg=round(float(csat_q[0]), 1) if csat_q[0] is not None else None,
         csat_count=csat_q[1],
         deltas=SupportDeltas(
-            open_wow=open_now - week_ago_open,
+            open_wow=None,  # No existe una instantánea histórica para reconstruir esta cola.
             resolved_mom_pct=round((resolved_30 - resolved_prev) / resolved_prev, 4) if resolved_prev else None,
-            first_response_mom_hours=round(fr_now - fr_prev, 1) if fr_now and fr_prev else None),
+            first_response_mom_hours=round(fr_now - fr_prev, 1) if fr_now is not None and fr_prev is not None else None),
         computed_at=now)
 
 
@@ -162,7 +165,7 @@ async def list_tickets(db: Db,
     return Page(items=[_ticket_out(t) for t in rows], page=page, page_size=page_size, total=total)
 
 
-async def _get_ticket(db, ticket_id: str) -> models.Ticket:
+async def _get_ticket(db, ticket_id: str, lock=False) -> models.Ticket:
     t = None
     raw = ticket_id.lstrip("#")
     if raw.isdigit():
@@ -170,11 +173,13 @@ async def _get_ticket(db, ticket_id: str) -> models.Ticket:
                               .where(models.Ticket.number == int(raw)))).scalar_one_or_none()
     else:
         try:
-            t = await db.get(models.Ticket, UUID(raw))
+            t = await db.scalar(select(models.Ticket).where(models.Ticket.id == UUID(raw)))
         except ValueError:
             t = None
     if t is None:
         raise not_found()
+    if lock:
+        await db.refresh(t, with_for_update={'of': models.Ticket})
     return t
 
 
@@ -185,10 +190,14 @@ async def ticket_detail(ticket_id: str, db: Db):
     replies = (await db.execute(select(func.count()).select_from(models.TicketReply)
                                 .where(models.TicketReply.ticket_id == t.id))).scalar_one()
     base = _ticket_out(t).model_dump()
+    survey = await db.scalar(select(models.TicketSurvey).where(models.TicketSurvey.ticket_id == t.id))
     return TicketDetailOut(**base, description=t.description,
                            requester_context=t.requester_context, replies_count=replies,
-                           csat=Csat(score=t.csat_score, comment=t.csat_comment)
-                           if t.csat_score is not None else None)
+                           csat=Csat(score=t.csat_score, comment=t.csat_comment,
+                               resolution=survey.resolution if survey else None,
+                               answered_at=survey.answered_at if survey else None)
+                           if t.csat_score is not None else None,
+                           survey=SurveyDeliveryOut.model_validate(survey) if survey else None)
 
 
 # ---------- 8.3 Crear ----------
@@ -233,7 +242,8 @@ async def create_ticket(body: TicketCreateIn, request: Request, db: Db,
 @router.patch("/tickets/{ticket_id}", response_model=TicketOut)
 async def patch_ticket(ticket_id: str, body: TicketPatchIn, request: Request, db: Db,
                        admin: models.AdminUser = require("support", write=True)):
-    t = await _get_ticket(db, ticket_id)
+    t = await _get_ticket(db, ticket_id, lock=True)
+    original_status = TicketStatus(t.status)
     before = {"status": t.status, "priority": t.priority, "category": t.category,
               "assigned_to": str(t.assigned_to) if t.assigned_to else None}
     if body.status is not None:
@@ -243,7 +253,7 @@ async def patch_ticket(ticket_id: str, body: TicketPatchIn, request: Request, db
                    "crea uno nuevo).")
             raise conflict("INVALID_TRANSITION", msg)
         t.status = target
-        if target == TicketStatus.resolved:
+        if target == TicketStatus.resolved and target != current:
             t.resolved_at = now_utc()
     if body.priority is not None:
         t.priority = body.priority
@@ -257,10 +267,40 @@ async def patch_ticket(ticket_id: str, body: TicketPatchIn, request: Request, db
         t.assigned_to = body.assigned_to
     await db.flush()
     await db.refresh(t)
+    if t.status == TicketStatus.resolved and original_status != TicketStatus.resolved:
+        await queue_survey(db, t, request)
+    elif original_status == TicketStatus.resolved and t.status == TicketStatus.in_progress:
+        await revoke_survey(db, t)
     await audit(db, request, "ticket.update", "ticket", t.id, before=before,
                 after={"status": t.status, "priority": t.priority, "category": t.category,
                        "assigned_to": str(t.assigned_to) if t.assigned_to else None})
     return _ticket_out(t)
+
+
+@router.post('/tickets/{ticket_id}/survey', response_model=SurveyDeliveryOut)
+async def retry_survey(ticket_id: str, request: Request, db: Db,
+                       admin: models.AdminUser = require('support', write=True)):
+    t = await _get_ticket(db, ticket_id, lock=True)
+    if t.status not in {'resolved', 'closed'}:
+        raise conflict('TICKET_NOT_RESOLVED', 'La encuesta está disponible para tickets resueltos o cerrados.')
+    if t.csat_score is not None:
+        raise conflict('SURVEY_ANSWERED', 'La encuesta ya fue respondida.')
+    return SurveyDeliveryOut.model_validate(await queue_survey(db, t, request))
+
+
+@router.post('/surveys/inspect', response_model=SurveyPublicOut)
+async def inspect_survey(body: SurveyTokenIn, response: Response, db: Db):
+    response.headers['Cache-Control'] = 'no-store'
+    row, ticket = await available_survey(db, body.token)
+    return SurveyPublicOut(number=ticket.number, expires_at=row.expires_at,
+                           answered=row.answered_at is not None or ticket.csat_score is not None)
+
+
+@router.post('/surveys/answer')
+async def submit_survey(body: SurveyAnswerIn, request: Request, response: Response, db: Db):
+    response.headers['Cache-Control'] = 'no-store'
+    await answer_survey(db, body, request)
+    return {'message': 'Gracias por evaluar la atención.'}
 
 
 # ---------- 8.5 Responder ----------

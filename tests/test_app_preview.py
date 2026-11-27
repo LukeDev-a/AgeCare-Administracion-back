@@ -1,0 +1,257 @@
+from datetime import timedelta
+from uuid import uuid4, UUID
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+from app import models
+from app.analytics_models import AnalyticsSource, UsageSession
+from app.config import get_settings
+from app.database import Base, get_db
+from app.main import app
+from app.security import now_utc, hash_refresh
+from app.unified_analytics import refresh_unified
+from app.linked_cohorts import linked_funnel
+from app.routers import metrics_commercial
+
+BASE = '/api/v1/app-preview'
+PASSWORD = 'LocalTest123!'
+
+
+@pytest_asyncio.fixture
+async def preview(monkeypatch):
+    for key,value in dict(environment='dev',app_preview_enabled=True,end_users_demo_enabled=True,
+        daily_account_growth_enabled=False,allows_origins='http://localhost:8080').items():
+        monkeypatch.setattr(get_settings(),key,value)
+    engine = create_async_engine('sqlite+aiosqlite://')
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine,expire_on_commit=False)
+    async with factory() as db:
+        db.add(models.Feature(feature_key='test',name='Función',applicable_roles=['family']))
+        db.add(models.SystemSetting(key='plan_prices',value={'gold':1000,'platinum':10000,'provider':5000},
+            value_schema={},description='Planes',version=1))
+        await db.flush()
+        await refresh_unified(db,prepare=True)
+        await db.commit()
+    async def dependency():
+        async with factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+    app.dependency_overrides[get_db] = dependency
+    async with AsyncClient(transport=ASGITransport(app=app),base_url='http://localhost:8000',
+                            headers={'Origin':'http://localhost:8080'}) as client:
+        yield client,factory
+    app.dependency_overrides.pop(get_db,None)
+    await engine.dispose()
+
+
+async def registration(client,email='persona@example.com'):
+    response = await client.post(BASE+'/register',json=dict(full_name='Persona de Prueba',email=email,password=PASSWORD))
+    assert response.status_code==201,response.text
+    return response.json(),{'Authorization':'Bearer '+response.json()['access_token']}
+
+
+@pytest.mark.asyncio
+async def test_family_creates_elder_without_account_and_link_persists(preview):
+    client,factory=preview
+    created,headers=await registration(client)
+    body={'full_name':'  José   Ramírez  ','request_id':str(uuid4())}
+    response=await client.post(BASE+'/patients',headers=headers,json=body)
+    assert response.status_code==201,response.text
+    elder=response.json()
+    assert elder['full_name']=='José Ramírez' and elder['role']=='family' and elder['is_owner']
+    assert (await client.post(BASE+'/patients',headers=headers,json=body)).json()==elder
+    assert (await client.get(BASE+'/patients',headers=headers)).json()['items']==[elder]
+    me=(await client.get(BASE+'/me',headers=headers)).json()
+    assert me['memberships']==[{'patient_id':elder['patient_id'],'patient_name':'José Ramírez','role':'family'}]
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.AppAccount))==1
+        assert await db.scalar(select(func.count()).select_from(models.AppPreviewAccess))==1
+        assert await db.scalar(select(func.count()).select_from(models.AppPatient))==1
+        assert await db.scalar(select(func.count()).select_from(models.AppMembership))==1
+        assert await db.scalar(select(func.count()).select_from(models.PaymentSubscription))==0
+        assert await db.scalar(select(func.count()).select_from(models.PaymentCharge))==0
+        from app.routers.end_users import user_detail
+        account=await db.get(models.AppAccount,UUID(created['user']['user_id']))
+        detail=await user_detail(db,account)
+        assert detail.roles==['family'] and detail.memberships[0].patient_name=='José Ramírez'
+        await refresh_unified(db)
+        await db.commit()
+        assert await db.scalar(select(func.count()).select_from(models.AuditLog).where(models.AuditLog.action=='app_preview.patient_create'))==1
+    await client.post(BASE+'/logout',headers=headers)
+    session=(await client.post(BASE+'/login',json={'email':'persona@example.com','password':PASSWORD})).json()
+    assert session['user']['memberships']==me['memberships']
+    assert (await client.get(BASE+'/patients',headers={'Authorization':'Bearer '+session['access_token']})).json()['items']==[elder]
+
+
+@pytest.mark.asyncio
+async def test_patient_access_is_scoped_and_only_family_can_be_created(preview):
+    client,factory=preview
+    _,headers=await registration(client)
+    _,other=await registration(client,'otro@example.com')
+    body={'full_name':'José Ramírez','request_id':str(uuid4())}
+    first=await client.post(BASE+'/patients',headers=headers,json=body)
+    assert (await client.get(BASE+'/patients',headers=other)).json()['items']==[]
+    second=await client.post(BASE+'/patients',headers=other,json=body)
+    assert second.json()['patient_id']!=first.json()['patient_id']  # No vincular personas por compartir nombre.
+    assert (await client.get(BASE+'/patients')).status_code==401
+    assert (await client.post(BASE+'/patients',json=body)).status_code==401
+    for changed in ({'full_name':' '},{'request_id':'bad'},{'role':'caregiver'},{'email':'adulto@example.com'},
+                    {'patient_id':first.json()['patient_id']}):
+        assert (await client.post(BASE+'/patients',headers=headers,json={**body,**changed})).status_code==422
+    assert (await client.post(BASE+'/patients',headers=headers,json={**body,'full_name':'Otro nombre'})).status_code==409
+    assert (await client.post(BASE+'/patients',headers=headers,json={**body,'request_id':str(uuid4()),'full_name':'JOSÉ RAMÍREZ'})).status_code==409
+
+
+@pytest.mark.asyncio
+async def test_patient_and_membership_roll_back_if_audit_fails(preview,monkeypatch):
+    from app.routers import app_preview
+    client,factory=preview
+    _,headers=await registration(client)
+    async def fail(*args,**kwargs):
+        raise RuntimeError('audit unavailable')
+    monkeypatch.setattr(app_preview,'audit',fail)
+    async with AsyncClient(transport=ASGITransport(app=app,raise_app_exceptions=False),base_url='http://localhost:8000',
+            headers={'Origin':'http://localhost:8080',**headers}) as separate:
+        response=await separate.post(BASE+'/patients',json={'full_name':'José Ramírez','request_id':str(uuid4())})
+        assert response.status_code==500
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.AppPatient))==0
+        assert await db.scalar(select(func.count()).select_from(models.AppMembership))==0
+        assert await db.scalar(select(func.count()).select_from(models.AppAccount))==1
+
+
+@pytest.mark.asyncio
+async def test_registration_subscription_persistence_and_shared_finance(preview):
+    client,factory = preview
+    created,headers = await registration(client)
+    assert (await client.get(BASE+'/me',headers=headers)).json()['user_id']==created['user']['user_id']
+    offer = (await client.get(BASE+'/plans',headers=headers)).json()
+    assert offer['subscription'] is None and offer['plans'][0]['price']==1000
+    payload = dict(plan='gold',price=1000,version=1,confirmed=True)
+    response = await client.post(BASE+'/subscription',headers=headers,json=payload)
+    assert response.status_code==200,response.text
+    assert response.json()['active'] and response.json()['plan']=='Dorado'
+    assert (await client.post(BASE+'/subscription',headers=headers,json=payload)).json()['id']==response.json()['id']
+    assert (await client.post(BASE+'/subscription',headers=headers,json={**payload,'plan':'platinum'})).status_code==409
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.AppAccount))==1
+        assert await db.scalar(select(func.count()).select_from(models.PaymentSubscription))==1
+        assert await db.scalar(select(func.count()).select_from(models.PaymentCharge))==1
+        access = await db.scalar(select(models.AppPreviewAccess))
+        assert access.password_hash!=PASSWORD and access.session_hash==hash_refresh(created['access_token'])
+        assert await db.scalar(select(func.count()).select_from(models.AdminUser))==0
+        # El worker acepta la observación del registro y no la elimina ni la duplica.
+        await refresh_unified(db)
+        await db.commit()
+        summary = await metrics_commercial.commercial_summary(db,'current_month')
+        mix = await metrics_commercial.plans(db)
+        funnel = await linked_funnel(db,now=now_utc())
+        assert summary.registered_users==mix.totals.users==funnel.accounts==1
+        assert summary.paying_users==funnel.stages[-1].users==1
+        assert summary.mrr_clp==mix.totals.mrr_clp==1000
+        assert await db.scalar(select(func.count()).select_from(UsageSession))==1
+        await refresh_unified(db,now_utc()+timedelta(days=2))
+        assert await db.scalar(select(func.count()).select_from(UsageSession))==1  # No uso futuro inventado para esta cuenta.
+    # Nueva petición y nuevo login conservan el plan. El token antiguo se revoca.
+    login = await client.post(BASE+'/login',json={'email':'persona@example.com','password':PASSWORD})
+    assert login.status_code==200
+    new_headers = {'Authorization':'Bearer '+login.json()['access_token']}
+    assert (await client.get(BASE+'/me',headers=headers)).status_code==401
+    assert (await client.get(BASE+'/plans',headers=new_headers)).json()['subscription']['plan']=='Dorado'
+    assert (await client.post(BASE+'/logout',headers=new_headers)).status_code==204
+    assert (await client.get(BASE+'/me',headers=new_headers)).status_code==401
+
+
+@pytest.mark.asyncio
+async def test_tokens_do_not_cross_accounts_or_administration(preview):
+    client,factory = preview
+    first,headers = await registration(client)
+    _,second = await registration(client,'segunda@example.com')
+    assert (await client.get(BASE+'/plans',headers=second)).json()['subscription'] is None
+    assert (await client.get('/api/v1/admin/payments',headers=headers)).status_code==401
+    assert (await client.post(BASE+'/subscription',json=dict(plan='gold',price=1000,version=1,confirmed=True))).status_code==401
+    assert (await client.get(BASE+'/me',headers={'Authorization':'Bearer mock-access'})).status_code==401
+    assert (await client.post(BASE+'/register',json=dict(full_name='Otro',email='PERSONA@example.com',password=PASSWORD))).status_code==409
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.AppAccount))==2
+        access = await db.scalar(select(models.AppPreviewAccess).where(models.AppPreviewAccess.session_hash==hash_refresh(first['access_token'])))
+        access.expires_at=now_utc()-timedelta(seconds=1)
+        await db.commit()
+    assert (await client.get(BASE+'/me',headers=headers)).status_code==401
+
+
+@pytest.mark.asyncio
+async def test_flags_local_origin_and_invalid_input(preview,monkeypatch):
+    client,factory=preview
+    body=dict(full_name='Persona',email='persona@example.com',password=PASSWORD)
+    for key,value in [('app_preview_enabled',False),('environment','prod'),('end_users_demo_enabled',False)]:
+        previous=getattr(get_settings(),key)
+        monkeypatch.setattr(get_settings(),key,value)
+        assert (await client.post(BASE+'/register',json=body)).status_code==404
+        monkeypatch.setattr(get_settings(),key,previous)
+    assert (await client.post(BASE+'/register',json=body,headers={'Origin':'https://evil.example'})).status_code==404
+    assert (await client.post('https://public.example'+BASE+'/register',json=body)).status_code==404
+    for changed in [dict(password='short'),dict(full_name=' '),dict(email='invalid'),dict(user_id='other')]:
+        assert (await client.post(BASE+'/register',json={**body,**changed})).status_code==422
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.AppAccount))==0
+
+
+@pytest.mark.asyncio
+async def test_price_version_and_confirmation_rejected_without_charge(preview):
+    client,factory=preview
+    _,headers=await registration(client)
+    body=dict(plan='gold',price=1000,version=1,confirmed=True)
+    for changed,status in [(dict(confirmed=False),422),(dict(price=1),409),(dict(version=0),409),(dict(plan='unknown'),422)]:
+        assert (await client.post(BASE+'/subscription',headers=headers,json={**body,**changed})).status_code==status
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.PaymentCharge))==0
+        setting=await db.get(models.SystemSetting,'plan_prices')
+        setting.value={'gold':2000,'platinum':10000,'provider':5000}; setting.version=2
+        await db.commit()
+    assert (await client.post(BASE+'/subscription',headers=headers,json=body)).status_code==409
+    assert (await client.post(BASE+'/subscription',headers=headers,json={**body,'price':2000,'version':2})).status_code==200
+
+
+@pytest.mark.asyncio
+async def test_rejected_login_lockout_and_sensitive_fields_not_in_audit(preview):
+    client,factory=preview
+    created,headers=await registration(client)
+    for _ in range(5):
+        assert (await client.post(BASE+'/login',json=dict(email='persona@example.com',password='Incorrect123!'))).status_code==401
+    assert (await client.post(BASE+'/login',json=dict(email='persona@example.com',password=PASSWORD))).status_code==423
+    async with factory() as db:
+        events=(await db.scalars(select(models.AuditLog))).all()
+        contents=str([(event.before,event.after) for event in events])
+        assert PASSWORD not in contents and created['access_token'] not in contents
+        assert (await db.scalar(select(models.AppPreviewAccess))).failed_attempts==0
+
+
+@pytest.mark.asyncio
+async def test_audit_failure_rolls_back_registration_and_subscription(preview,monkeypatch):
+    from app.routers import app_preview
+    client,factory=preview
+    original=app_preview.audit
+    async def fail(*args,**kwargs):
+        raise RuntimeError('isolated audit failure')
+    monkeypatch.setattr(app_preview,'audit',fail)
+    with pytest.raises(Exception):
+        await registration(client)
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.AppAccount))==0
+        assert await db.scalar(select(func.count()).select_from(models.AppPreviewAccess))==0
+    monkeypatch.setattr(app_preview,'audit',original)
+    _,headers=await registration(client)
+    monkeypatch.setattr(app_preview,'audit',fail)
+    with pytest.raises(Exception):
+        await client.post(BASE+'/subscription',headers=headers,json=dict(plan='gold',price=1000,version=1,confirmed=True))
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(models.PaymentCharge))==0
+        assert await db.scalar(select(func.count()).select_from(models.PaymentSubscription))==0
