@@ -1,5 +1,7 @@
 # Ayuda y soporte desde la app local
 
+Actualización1dic2026: el detalle incluye la encuesta propia y permite responder la misma del correo por el POST survey existente, sin exponer tokens ni permisos de personal. Ver [encuestas-soporte.md](encuestas-soporte.md). Esto sustituye únicamente la exclusión anterior de encuesta móvil: las notas internas, contexto, asignación y datos de envío siguen privados.
+
 Implementado el 30 de noviembre de 2026 para conectar las solicitudes del usuario con la consola. No requiere migración ni tablas nuevas: utiliza support_tickets, support_ticket_replies y la auditoría existentes.
 
 ## Conversación bidireccional — ampliación del 30nov2026

@@ -11,17 +11,17 @@ from app.deps import Db, require
 from app.enums import (CATEGORY_NAMES, WRITE, AppRole, TicketCategory, TicketChannel, TicketPriority,
                        TicketStatus)
 from app.errors import ApiError, conflict, not_found,invalid,forbidden
-from app.app_support import support_reader,AppTicketCreateIn,AppReplyCreateIn,AppTicketOut,AppTicketDetailOut,app_ticket_out
+from app.app_support import support_reader,AppTicketCreateIn,AppReplyCreateIn,AppTicketOut,AppTicketDetailOut,app_ticket_out,AppSurveyOut,app_survey_out
 from app.end_users_demo import demo_available
 from app.schemas.common import Page
 from app.schemas.support import (Assignee, ByCategoryOut, CategoryRow, Csat, ReplyCreateIn,
                                  ReplyOut, Requester, SupportDeltas, SupportSummaryOut,
                                  TicketCreateIn, TicketDetailOut, TicketOut, TicketPatchIn, SupportAgentOut)
 from app.security import now_utc
-from app.schemas.support import SurveyAnswerIn, SurveyDeliveryOut, SurveyPublicOut, SurveyTokenIn
+from app.schemas.support import SurveyAnswerIn, SurveyDeliveryOut, SurveyPublicOut, SurveyTokenIn,AppSurveyAnswerIn
 from app.schemas.support import AdminReplyOut,ReplyMailRetryIn
 from app.ticket_reply_mail import prepare_reply_email,deliver_reply_email
-from app.ticket_surveys import available_survey, answer_survey, queue_survey, revoke_survey,deliver_pending
+from app.ticket_surveys import available_survey, answer_survey, answer_app_survey, queue_survey, revoke_survey,deliver_pending
 
 router = APIRouter(prefix="/support", tags=["Soporte"])
 
@@ -196,7 +196,8 @@ async def ticket_detail(ticket_id: str, db: Db,actor: models.AdminUser | models.
     t = await _get_ticket(db, ticket_id)
     if isinstance(actor,models.AppAccount):
         if t.requester_user_id!=actor.id:raise not_found()
-        return app_ticket_out(t,detail=True)
+        survey=await db.scalar(select(models.TicketSurvey).where(models.TicketSurvey.ticket_id==t.id))
+        return app_ticket_out(t,detail=True,survey=survey)
     replies = (await db.execute(select(func.count()).select_from(models.TicketReply)
                                 .where(models.TicketReply.ticket_id == t.id))).scalar_one()
     base = _ticket_out(t).model_dump()
@@ -305,10 +306,18 @@ async def patch_ticket(ticket_id: str, body: TicketPatchIn, request: Request, db
     return _ticket_out(t)
 
 
-@router.post('/tickets/{ticket_id}/survey', response_model=SurveyDeliveryOut)
+@router.post('/tickets/{ticket_id}/survey', response_model=SurveyDeliveryOut | AppSurveyOut)
 async def retry_survey(ticket_id: str, request: Request, db: Db,
-                       admin: models.AdminUser = require('support', write=True)):
+                       body: AppSurveyAnswerIn | None = None,
+                       actor: models.AdminUser | models.AppAccount = support_reader()):
     t = await _get_ticket(db, ticket_id, lock=True)
+    if isinstance(actor,models.AppAccount):
+        if t.requester_user_id!=actor.id:raise not_found()
+        if body is None:raise invalid('INVALID_SURVEY_RESPONSE','Completa la encuesta desde tu cuenta.')
+        row=await answer_app_survey(db,t,body,request)
+        return app_survey_out(t,row)
+    if actor.role not in WRITE['support']:raise forbidden()
+    if body is not None:raise invalid('INVALID_SURVEY_RESPONSE','Solo el solicitante puede responder la encuesta.')
     if t.status not in {'resolved', 'closed'}:
         raise conflict('TICKET_NOT_RESOLVED', 'La encuesta está disponible para tickets resueltos o cerrados.')
     if t.csat_score is not None:

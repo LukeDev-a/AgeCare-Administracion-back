@@ -1,5 +1,19 @@
 # Encuestas de atención de soporte
 
+## Misma encuesta en la app — 1 de diciembre de 2026
+
+El solicitante con sesión local puede responder en Ayuda y soporte → detalle de su ticket → Responder encuesta. Usa la misma fila support_ticket_surveys, las mismas preguntas (satisfacción1–5, resolución Sí/Parcialmente/No y comentario opcional hasta1000) y el mismo plazo de14días que el enlace de correo. No exige entrega de correo exitosa: al resolver se prepara el registro y la disponibilidad móvil es independiente del estado de envío.
+
+GET del detalle existente incorpora una proyección `survey` exclusiva del solicitante: estado available/answered/expired/unavailable, vencimiento y, si respondió, su propia valoración/resolución/comentario/fecha. No incluye token/hash/enlace, destinatario, payload ni estado de entrega del personal. El listado y las notas privadas conservan su separación.
+
+POST `/api/v1/admin/support/tickets/{ticket_id}/survey` conserva la solicitud/reintento de correo del personal sin cuerpo. Con sesión de la app permite responder solo su propio ticket usando score/resolution/comment/expires_at; el vencimiento vincula la respuesta a la emisión leída y rechaza formularios anteriores a una reapertura/reemisión. Personal no puede responder por la persona y la app no puede solicitar correos. Se reutiliza la ruta, sin migración ni credenciales administrativas en Flutter.
+
+App y correo usan la misma escritura condicional y orden de bloqueo ticket→encuesta. Responder desde un canal bloquea el otro, actualiza el mismo CSAT de consola/indicadores y elimina el material de envío pendiente. Reabrir invalida una encuesta pendiente; una respuesta existente se conserva. Flutter refresca el estado, confirma antes de enviar, conserva el formulario ante fallo y muestra el resultado también cuando se respondió por correo.
+
+Conversación de la consola ofrece ahora solo Respuesta pública y Nota interna. Se retiró el selector Correo recibido; los mensajes históricos ya registrados por ese medio y su autor/registrador se conservan. El envío explícito de respuestas públicas por correo sigue disponible.
+
+Validación:67 pruebas backend de encuestas/soporte/correo/roles,227 React completas y58 Flutter con las banderas locales correctas. PostgreSQL temporal comprobó concurrencia app/correo y app/app: un éxito y un rechazo, una fila y un evento de respuesta; base retirada. Transporte simulado, sin correos ni Gemini reales. Build React y lint de TicketDetail correctos. La ejecución habitual del backend no se reinicia como parte de estas pruebas: reconstruir en la copia usada para incorporar el cambio.
+
 Ampliación autorizada el 24 de noviembre de 2026. Reincorpora satisfacción del ticket, anteriormente excluida. No sustituye las respuestas públicas ni las notas internas del personal.
 
 ## Corrección de destinatarios y envío selectivo — 30nov2026

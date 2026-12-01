@@ -2,6 +2,14 @@
 
 Despliegue Render/Neon: [guía de configuración y estado](docs/render-neon.md). Usar Dockerfile.render para la nube; el Dockerfile y Compose habituales siguen destinados al entorno local. El archivo .env.render es privado y nunca se sube al repositorio.
 
+## Arranque local de consola y app web
+
+Desde esta carpeta, ejecutar `docker compose up -d --build api`. El Compose habitual admite la app en `http://localhost:8080`, conserva los orígenes configurados para la consola y habilita el recorrido local de cuentas/cuidado. La app se abre con su lanzador de Flutter por separado. No es necesario ejecutar un segundo comando de Compose.
+
+Gemini/adaptación/TTS respetan `ADMIN_CONTENT_WORKER_ENABLED` del `.env` (false si no está definido), las credenciales y condiciones del proveedor existentes. Este ajuste no habilita Gemini automáticamente ni cambia claves. Las opciones de la app pueden deshabilitarse explícitamente mediante sus variables; el backend conserva la restricción a desarrollo y direcciones locales.
+
+El archivo `docker-compose.web-preview.yml` sigue disponible para pausar el correo general y la carga inicial. Ya no es obligatorio para abrir la app, y también respeta la selección de contenido del `.env`. No borrar volúmenes ni sobrescribir el `.env` al trasladar esta configuración.
+
 Vista previa de juegos: [corrección para jugar dentro del iframe e instrucciones de integración](docs/diagnostico-vista-previa-juegos.md). Incorporar juntos game_static.py y disponibilidad.js; conserva bloqueo de juegos inactivos sin ampliar CORS administrativo. Sin migración ni nuevas claves.
 
 Fase 04: [contratos, cohortes, actualización y límites de analítica comercial](docs/analitica-comercial.md). Migración 0007 y worker local de cohortes; fuentes reales y unidad facturable de planes pendientes. Para aplicar el código actualizado en desarrollo, desde esta carpeta: `docker compose up -d --build api`. No borrar volúmenes.

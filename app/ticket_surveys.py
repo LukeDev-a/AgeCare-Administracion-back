@@ -86,12 +86,33 @@ async def available_survey(db, token):
 
 async def answer_survey(db, body, request):
     row, ticket = await available_survey(db, body.token)
+    await record_survey_answer(db,row,ticket,body,request)
+
+
+async def answer_app_survey(db,ticket,body,request):
+    # El router comprobó propietario y bloqueó el ticket, igual que el enlace público.
+    row=await db.scalar(select(models.TicketSurvey).where(models.TicketSurvey.ticket_id==ticket.id)
+        .with_for_update().execution_options(populate_existing=True))
+    if ticket.csat_score is not None or (row and row.answered_at):
+        raise conflict('SURVEY_ANSWERED','Esta encuesta ya fue respondida. Gracias por tu opinión.')
+    if (row is None or row.revoked_at or ticket.status not in {'resolved','closed'}
+            or as_utc(row.expires_at)<=now_utc()):
+        raise invalid('INVALID_SURVEY','La encuesta no está disponible, venció o el ticket se reabrió.')
+    if as_utc(body.expires_at)!=as_utc(row.expires_at):
+        raise conflict('SURVEY_UPDATED','La encuesta cambió. Actualiza el ticket antes de responder.')
+    await record_survey_answer(db,row,ticket,body,request)
+    await db.flush()
+    await db.refresh(row)
+    return row
+
+
+async def record_survey_answer(db,row,ticket,body,request):
     if row.answered_at or ticket.csat_score is not None:
         raise conflict('SURVEY_ANSWERED', 'Esta encuesta ya fue respondida. Gracias por tu opinión.')
     answered = now_utc()
     result = await db.execute(update(models.TicketSurvey).where(models.TicketSurvey.id == row.id,
         models.TicketSurvey.answered_at.is_(None), models.TicketSurvey.revoked_at.is_(None),
-        models.TicketSurvey.token_hash == hash_refresh(body.token), models.TicketSurvey.expires_at > answered)
+        models.TicketSurvey.token_hash == row.token_hash, models.TicketSurvey.expires_at > answered)
         .values(answered_at=answered, resolution=body.resolution, payload_encrypted=None)
         .execution_options(synchronize_session=False))
     if result.rowcount != 1:

@@ -1,8 +1,9 @@
-# Vista web local. Solo envía invitaciones solicitadas desde el círculo de cuidado.
+# Perfil local alternativo: pausa correo general y carga inicial; respeta Gemini del .env.
+# El docker-compose.yml habitual ya admite la app sin necesitar este archivo.
 services:
   api:
     environment:
-      ADMIN_ALLOWS_ORIGINS: "http://localhost:5173,http://localhost:3000,http://localhost:8080,http://127.0.0.1:8080"
+      ADMIN_ALLOWS_ORIGINS: "${ADMIN_ALLOWS_ORIGINS:-http://localhost:5173,http://localhost:3000},http://localhost:8080,http://127.0.0.1:8080"
       ADMIN_SEED_DEMO_ENABLED: "false"
       ADMIN_BOOTSTRAP_DEV_ACCOUNTS: "false"
       ADMIN_COMMERCIAL_WORKER_ENABLED: "true"

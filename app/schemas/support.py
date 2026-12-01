@@ -89,12 +89,8 @@ class SurveyDeliveryOut(BaseModel):
     model_config = {'from_attributes': True}
 
 
-class SurveyTokenIn(BaseModel):
-    token: str = Field(min_length=32, max_length=128)
+class SurveyResponseIn(BaseModel):
     model_config = {'extra': 'forbid'}
-
-
-class SurveyAnswerIn(SurveyTokenIn):
     score: int = Field(ge=1, le=5, strict=True)
     resolution: Literal['yes', 'partially', 'no']
     comment: str | None = Field(default=None, max_length=1000)
@@ -112,10 +108,13 @@ class SurveyTokenIn(BaseModel):
     model_config = {'extra': 'forbid'}
 
 
-class SurveyAnswerIn(SurveyTokenIn):
-    score: int = Field(ge=1, le=5, strict=True)
-    resolution: Literal['yes', 'partially', 'no']
-    comment: str | None = Field(default=None, max_length=1000)
+class SurveyAnswerIn(SurveyTokenIn, SurveyResponseIn):
+    pass
+
+
+class AppSurveyAnswerIn(SurveyResponseIn):
+    # Vincula la respuesta a la emisión que el solicitante leyó, sin token de correo.
+    expires_at: datetime
 
 
 class TicketDetailOut(TicketOut):

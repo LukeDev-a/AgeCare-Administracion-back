@@ -1,6 +1,7 @@
 """Acceso local del solicitante a las rutas de soporte existentes; nunca concede permisos de personal."""
 from datetime import datetime
 from uuid import UUID
+from typing import Literal
 from fastapi import Depends,Request,Response
 from pydantic import BaseModel,ConfigDict,Field
 from app import models
@@ -8,6 +9,25 @@ from app.deps import Db,get_current_admin
 from app.enums import READ,TicketCategory,TicketStatus,TicketChannel
 from app.config import get_settings
 from app.errors import forbidden,unauthorized
+from app.security import as_utc,now_utc
+
+class AppSurveyOut(BaseModel):
+    status: Literal['available','answered','expired','unavailable']
+    expires_at: datetime | None = None
+    answered_at: datetime | None = None
+    score: int | None = None
+    resolution: Literal['yes','partially','no'] | None = None
+    comment: str | None = None
+
+def app_survey_out(ticket, row):
+    if ticket.csat_score is not None or (row and row.answered_at):
+        return AppSurveyOut(status='answered',expires_at=row.expires_at if row else None,
+            answered_at=row.answered_at if row else None,score=ticket.csat_score,
+            resolution=row.resolution if row else None,comment=ticket.csat_comment)
+    if row is None:return None
+    status=('unavailable' if row.revoked_at or ticket.status not in {'resolved','closed'}
+        else 'expired' if as_utc(row.expires_at)<=now_utc() else 'available')
+    return AppSurveyOut(status=status,expires_at=row.expires_at)
 
 def support_reader():
     async def reader(request:Request,response:Response,db:Db):
@@ -52,8 +72,9 @@ class AppTicketOut(BaseModel):
 
 class AppTicketDetailOut(AppTicketOut):
     description:str
+    survey:AppSurveyOut | None = None
 
-def app_ticket_out(ticket,detail=False):
+def app_ticket_out(ticket,detail=False,survey=None):
     values={key:getattr(ticket,key) for key in AppTicketOut.model_fields}
-    if detail:return AppTicketDetailOut(**values,description=ticket.description)
+    if detail:return AppTicketDetailOut(**values,description=ticket.description,survey=app_survey_out(ticket,survey))
     return AppTicketOut(**values)

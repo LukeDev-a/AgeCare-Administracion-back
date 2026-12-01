@@ -39,8 +39,8 @@ async def test_app_ticket_console_response_private_notes_and_ownership(preview):
     assert visible['items'][0]['internal'] is False
     assert 'Nota privada' not in str(visible)
     detail=(await client.get(URL+'/'+id,headers=own)).json()
-    assert set(detail)=={'id','number','subject','category','status','channel','created_at','updated_at','description'}
-    assert 'requester_context' not in detail and 'csat' not in detail and 'survey' not in detail
+    assert set(detail)=={'id','number','subject','category','status','channel','created_at','updated_at','description','survey'}
+    assert 'requester_context' not in detail and 'csat' not in detail and detail['survey'] is None
     assert (await client.get(URL,headers=foreign)).json()['total']==0
     for ticket_key in (id,str(item['number'])):
         assert (await client.get(URL+'/'+ticket_key,headers=foreign)).status_code==404

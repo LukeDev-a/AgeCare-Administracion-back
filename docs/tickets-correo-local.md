@@ -1,5 +1,7 @@
 # Tickets por correo: recepción manual y envío desde la consola
 
+Actualización1dic2026: se retira Correo recibido del selector visible de conversación por petición del usuario. Permanecen Respuesta pública y Nota interna y el envío opcional de respuestas por correo. El historial de transcripciones ya guardadas se conserva; los contratos anteriores no se eliminan como efecto de retirar el control. Encuesta compartida app/correo descrita en [encuestas-soporte.md](encuestas-soporte.md).
+
 Implementado en local el 30 de noviembre de 2026. El correo recibido se registra por el personal; no existe lectura automática del buzón ni integración de Gmail/IMAP.
 
 ## Recorrido
