@@ -127,3 +127,38 @@ async def test_accept_failure_rolls_back_request_and_membership(preview,monkeypa
         assert await db.scalar(select(func.count()).select_from(models.AppMembership))==2
         assert (await db.get(models.CareRequest,UUID(sent['id']))).status=='pending'
         assert (await db.get(AnalyticsAccount,UUID(caregiver['user']['user_id']))).profile=='family'
+
+
+@pytest.mark.asyncio
+async def test_options_scope_current_links_pending_and_self_profile(preview, monkeypatch):
+    client, factory, _, fh, caregiver, ch, _, sh, first, second, profile, body = await setup(preview, monkeypatch)
+    path = BASE + '/care-requests'
+    params = {'caregiver_id': profile['caregiver_id']}
+    assert (await client.get(path, params=params)).status_code == 401
+    own = (await client.get(path, params=params, headers=ch)).json()['request_options']
+    assert own['state'] == 'own_profile' and own['eligible_patients'] == []
+    stranger = (await client.get(path, params=params, headers=sh)).json()['request_options']
+    assert stranger['state'] == 'no_patients'
+    assert first['patient_id'] not in str(stranger) and second['patient_id'] not in str(stranger)
+    options = (await client.get(path, params=params, headers=fh)).json()['request_options']
+    assert options['state'] == 'available' and len(options['eligible_patients']) == 2
+    sent = (await client.post(path, headers=fh, json=body)).json()
+    options = (await client.get(path, params=params, headers=fh)).json()['request_options']
+    assert [p['patient_id'] for p in options['pending_patients']] == [first['patient_id']]
+    assert [p['patient_id'] for p in options['eligible_patients']] == [second['patient_id']]
+    result = await client.patch(path + '/' + sent['id'], headers=ch,
+        json={'decision': 'accepted', 'version': 1, 'confirmed': True})
+    assert result.status_code == 200
+    options = (await client.get(path, params=params, headers=fh)).json()['request_options']
+    assert [p['patient_id'] for p in options['linked_patients']] == [first['patient_id']]
+    assert [p['patient_id'] for p in options['eligible_patients']] == [second['patient_id']]
+    # Un vínculo ya existente, aunque no venga de una solicitud, tampoco es elegible.
+    async with factory() as db:
+        db.add(models.AppMembership(patient_id=UUID(second['patient_id']), user_id=UUID(caregiver['user']['user_id']),
+            role='caregiver', is_owner=False))
+        await db.commit()
+    options = (await client.get(path, params=params, headers=fh)).json()['request_options']
+    assert options['state'] == 'linked' and options['eligible_patients'] == []
+    assert len(options['linked_patients']) == 2
+    repeated = await client.post(path, headers=fh, json={**body, 'request_id': str(uuid4())})
+    assert repeated.status_code == 409 and repeated.json()['error']['code'] == 'ALREADY_LINKED'

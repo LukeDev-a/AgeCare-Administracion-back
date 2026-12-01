@@ -35,11 +35,46 @@ async def present(db,row,user_id):
         direction='sent' if row.requester_id==user_id else 'received',
         can_decide=profile.app_account_id==user_id and row.status=='pending')
 
-async def list_requests(db,user_id):
+async def request_options(db, user_id, caregiver_id):
+    profile = await db.get(models.CaregiverProfile, caregiver_id)
+    if profile is None or profile.status != 'approved':
+        raise not_found()
+    result = dict(state='unavailable', eligible_patients=[], linked_patients=[], pending_patients=[])
+    if profile.app_account_id == user_id:
+        return {**result, 'state': 'own_profile'}
+    receiver = await db.get(models.AppAccount, profile.app_account_id) if profile.app_account_id else None
+    sender = await db.get(models.AppAccount, user_id)
+    if not profile.certifications_verified or not receiver or not receiver.is_active or not sender.is_active:
+        return result
+    patients = (await db.scalars(select(models.AppPatient).join(models.AppMembership,
+        models.AppMembership.patient_id == models.AppPatient.id).where(
+        models.AppMembership.user_id == user_id, models.AppMembership.role == 'family',
+        models.AppMembership.is_owner.is_(True)).order_by(models.AppPatient.full_name, models.AppPatient.id))).all()
+    if not patients:
+        return {**result, 'state': 'no_patients'}
+    ids = [p.id for p in patients]
+    linked = set(await db.scalars(select(models.AppMembership.patient_id).where(
+        models.AppMembership.user_id == receiver.id, models.AppMembership.patient_id.in_(ids))))
+    pending = set(await db.scalars(select(models.CareRequest.patient_id).where(
+        models.CareRequest.caregiver_id == caregiver_id, models.CareRequest.patient_id.in_(ids),
+        models.CareRequest.status == 'pending')))
+    for patient in patients:
+        key = 'linked_patients' if patient.id in linked else 'pending_patients' if patient.id in pending else 'eligible_patients'
+        result[key].append(dict(patient_id=str(patient.id), full_name=patient.full_name))
+    result['state'] = 'available' if result['eligible_patients'] else 'pending' if result['pending_patients'] else 'linked'
+    return result
+
+
+async def list_requests(db,user_id,caregiver_id=None):
     stmt=select(models.CareRequest).join(models.CaregiverProfile,models.CaregiverProfile.id==models.CareRequest.caregiver_id).where(
         or_(models.CareRequest.requester_id==user_id,models.CaregiverProfile.app_account_id==user_id))
+    if caregiver_id is not None:
+        stmt = stmt.where(models.CareRequest.caregiver_id == caregiver_id)
     rows=(await db.scalars(stmt.order_by(models.CareRequest.created_at.desc(),models.CareRequest.id))).all()
-    return {'items':[await present(db,row,user_id) for row in rows]}
+    result = {'items':[await present(db,row,user_id) for row in rows]}
+    if caregiver_id is not None:
+        result['request_options'] = await request_options(db, user_id, caregiver_id)
+    return result
 
 async def create_request(db,request:Request,user_id,body:CareRequestIn):
     if not body.confirmed: raise invalid('CONFIRMATION_REQUIRED','Confirma el envío de la solicitud de cuidado.')

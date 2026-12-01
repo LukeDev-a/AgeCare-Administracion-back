@@ -154,10 +154,17 @@ async def review_profile(db, profile_id: UUID, *, lock: bool = False):
 
 
 @router.get("/caregivers/{profile_id}/reviews")
-async def caregiver_reviews(profile_id: UUID, db: Db):
+async def caregiver_reviews(profile_id: UUID, request: Request, db: Db):
     await review_profile(db, profile_id)
     review = models.CaregiverReview
     account = models.AppAccount
+    own_status = None
+    if request.headers.get('authorization'):
+        access = await current_access(request, db)
+        own = await db.scalar(select(review).where(
+            review.caregiver_id == profile_id, review.author_id == access.user_id))
+        if own is not None:
+            own_status = 'hidden' if own.hidden else 'visible'
     rows = await db.execute(
         select(review, account.full_name)
         .join(account, account.id == review.author_id)
@@ -165,7 +172,7 @@ async def caregiver_reviews(profile_id: UUID, db: Db):
         .order_by(review.created_at.desc(), review.id)
         .limit(50)
     )
-    return {"items": [
+    return {"own_review_status": own_status, "items": [
         {"id": row.id, "author_name": " ".join(f"{part[0]}." for part in name.split()[:2]),
          "rating": row.rating, "comment": row.comment}
         for row, name in rows
@@ -178,10 +185,12 @@ async def create_review(profile_id: UUID, body: ReviewIn, request: Request, db: 
     if not request.state.app_account.is_active or profile.app_account_id == access.user_id:
         raise invalid("REVIEW_NOT_ALLOWED", "Esta cuenta no puede reseñar este perfil.")
     review = models.CaregiverReview
-    existing = await db.scalar(select(review.id).where(
+    existing = await db.scalar(select(review).where(
         review.caregiver_id == profile_id, review.author_id == access.user_id,
     ))
     if existing is not None:
+        if existing.hidden:
+            raise conflict("REVIEW_HIDDEN", "Tu reseña anterior fue ocultada por moderación. Se conserva en el historial y no cuenta en la calificación. Solo se admite una reseña por cuenta y perfil.")
         raise conflict("REVIEW_EXISTS", "Ya tienes una reseña para este perfil.")
     row = review(caregiver_id=profile_id, author_id=access.user_id, rating=body.rating, comment=body.comment)
     db.add(row)
@@ -223,8 +232,8 @@ from app.caregiver_applications import ApplicationIn, application_out, own_profi
 from app.care_requests import CareRequestIn,CareDecisionIn,list_requests,create_request,decide
 
 @router.get('/care-requests')
-async def my_care_requests(db: Db,access: Access):
-    return await list_requests(db,access.user_id)
+async def my_care_requests(db: Db,access: Access,caregiver_id: UUID | None = None):
+    return await list_requests(db,access.user_id,caregiver_id)
 
 @router.post('/care-requests',status_code=201)
 async def send_care_request(body:CareRequestIn,request:Request,db:Db,access:Access):

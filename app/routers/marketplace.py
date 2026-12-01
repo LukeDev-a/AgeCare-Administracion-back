@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 
 from app import models
 from app.audit import audit
+from app.caregiver_reviews import visible_review_summaries
 from app.deps import Db, require, catalog_reader
 from app.enums import CaregiverStatus, ContentStatus, WRITE
 from app.errors import conflict, invalid, not_found, forbidden
@@ -19,13 +20,14 @@ from pydantic import ValidationError
 router = APIRouter(prefix="/marketplace", tags=["Catálogos marketplace"])
 
 
-def _cg_out(c: models.CaregiverProfile, include_note: bool = False) -> CaregiverOut:
+def _cg_out(c: models.CaregiverProfile, include_note: bool = False, summaries=None) -> CaregiverOut:
+    count, rating = (summaries or {}).get(c.id, (0, None)) if c.profession == 'caregiver' else (c.reviews_count, c.rating_avg)
     return CaregiverOut(caregiver_id=c.id, name=c.name, zone=c.zone,
                         profession=c.profession,registration_number=c.registration_number if include_note else None,version=c.version,
                         specialties=c.specialties or [], languages=c.languages or [],
                         certifications_count=c.certifications_count, certifications_verified=c.certifications_verified,
-                        rating_avg=c.rating_avg,
-                        reviews_count=c.reviews_count, status=CaregiverStatus(c.status),
+                        rating_avg=rating,
+                        reviews_count=count, status=CaregiverStatus(c.status),
                         submitted_at=c.submitted_at, reviewed_by_name=c.reviewed_by_name,
                         internal_note=c.internal_note if include_note else None)
 
@@ -78,11 +80,12 @@ async def list_caregivers(db: Db,
     else:
         total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
         rows = (await db.scalars(ordered.offset((page - 1) * page_size).limit(page_size))).all()
+    summaries = await visible_review_summaries(db, [c.id for c in rows if c.profession == 'caregiver'])
     if admin is None:
-        return Page[CaregiverPublicOut](items=[CaregiverPublicOut.model_validate({**_cg_out(c).model_dump(),
+        return Page[CaregiverPublicOut](items=[CaregiverPublicOut.model_validate({**_cg_out(c, summaries=summaries).model_dump(),
             'accepts_requests':c.app_account_id is not None}) for c in rows],
                     page=page, page_size=page_size, total=total)
-    return Page[CaregiverOut](items=[_cg_out(c, include_note=admin.role in WRITE['marketplace']) for c in rows],
+    return Page[CaregiverOut](items=[_cg_out(c, include_note=admin.role in WRITE['marketplace'], summaries=summaries) for c in rows],
                 page=page, page_size=page_size, total=total)
 
 
@@ -125,7 +128,7 @@ async def patch_caregiver(caregiver_id: UUID, body: CaregiverPatchIn, request: R
         c.version+=1
         await audit(db,request,'marketplace.certificate_review','caregiver_certificate',certificate.id,actor=admin,
             before=old,after={'profession':c.profession,'verified':certificate.verified,'version':certificate.version,'reason':certificate.review_note})
-        return _cg_out(c,include_note=True)
+        return _cg_out(c, include_note=True, summaries=await visible_review_summaries(db, [c.id]))
     if body.status is not None:
         if body.status == CaregiverStatus.approved and not c.certifications_verified:
             raise conflict("CERTIFICATION_REQUIRED",
@@ -148,7 +151,7 @@ async def patch_caregiver(caregiver_id: UUID, body: CaregiverPatchIn, request: R
     c.version+=1
     await audit(db, request, "marketplace.caregiver_update", "caregiver_profile", c.id,
                 before=before, after={"name":c.name,"profession":c.profession,"status": c.status, "reason": c.status_reason, "internal_note": c.internal_note})
-    return _cg_out(c, include_note=True)
+    return _cg_out(c, include_note=True, summaries=await visible_review_summaries(db, [c.id]))
 
 
 @router.get('/caregivers/{caregiver_id}/certificates')
