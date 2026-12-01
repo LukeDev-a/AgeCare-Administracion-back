@@ -196,8 +196,10 @@ async def report_review(review_id: UUID, body: ReviewReportIn, request: Request,
         raise not_found()
     profile = await review_profile(db, review.caregiver_id)
     reporter = request.state.app_account
-    if not reporter.is_active or review.author_id == access.user_id:
-        raise invalid("REPORT_NOT_ALLOWED", "Esta cuenta no puede reportar esta reseña.")
+    if not reporter.is_active:
+        raise invalid("REPORT_ACCOUNT_INACTIVE", "Tu cuenta está desactivada y no puede enviar reportes.")
+    if review.author_id == access.user_id:
+        raise invalid("REPORT_OWN_REVIEW", "Esta reseña fue publicada desde tu cuenta. Puedes reportar reseñas de otras personas.")
     item = models.ModerationItem
     existing = await db.scalar(select(item.id).where(item.review_id == review_id, item.status == "pending"))
     if existing is not None:

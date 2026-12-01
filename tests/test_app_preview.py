@@ -75,8 +75,13 @@ async def test_mobile_review_report_applies_console_decision(preview, decision):
     created = await client.post(reviews, headers=author, json={"rating": 5, "comment": "Reseña de prueba"})
     assert created.status_code == 201, created.text
     review_id = created.json()["id"]
+    second_review = await client.post(reviews, headers=reporter, json={"rating": 4, "comment": "Segunda cuenta"})
+    assert second_review.status_code == 201, second_review.text
+    second_id = second_review.json()["id"]
     report = f"{BASE}/reviews/{review_id}/report"
     assert (await client.post(report, json={"reason": "spam"})).status_code == 401
+    own_report = await client.post(report, headers=author, json={"reason": "spam"})
+    assert own_report.json()["error"]["code"] == "REPORT_OWN_REVIEW"
     sent = await client.post(report, headers=reporter, json={"reason": "spam"})
     assert sent.status_code == 200, sent.text
     repeated = await client.post(report, headers=reporter, json={"reason": "spam"})
@@ -86,12 +91,12 @@ async def test_mobile_review_report_applies_console_decision(preview, decision):
     pending = await client.get(queue, headers=admin, params={"type": "review"})
     assert pending.status_code == 200, pending.text
     assert [item["id"] for item in pending.json()["items"]] == [sent.json()["id"]]
-    assert [row["id"] for row in (await client.get(reviews)).json()["items"]] == [review_id]
+    assert {row["id"] for row in (await client.get(reviews)).json()["items"]} == {review_id, second_id}
     body = {"reason_code": "spam"} if decision == "reject" else {}
     resolved = await client.post(f"{queue}/{sent.json()['id']}/{decision}", headers=admin, json=body)
     assert resolved.status_code == 200, resolved.text
-    assert [row["id"] for row in (await client.get(reviews)).json()["items"]] == (
-        [] if decision == "reject" else [review_id]
+    assert {row["id"] for row in (await client.get(reviews)).json()["items"]} == (
+        {second_id} if decision == "reject" else {review_id, second_id}
     )
 
 
