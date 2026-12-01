@@ -19,6 +19,16 @@ from app.security import as_utc, hash_refresh, now_utc
 SURVEY_DAYS = 14
 
 
+async def recipient_block(db,ticket):
+    account=await db.get(models.AppAccount,ticket.requester_user_id) if ticket.requester_user_id else None
+    if account is None:return None  # Solicitante externo registrado expresamente por el personal.
+    # El seed no crea acceso: las cuentas registradas/invitadas por la app sí lo tienen.
+    if await db.get(models.AppPreviewAccess,account.id) is None:return 'demo_recipient'
+    if not account.is_active or account.email.strip().lower()!=ticket.requester_email.strip().lower():
+        return 'recipient_unavailable'
+    return None
+
+
 async def queue_survey(db, ticket, request):
     # El llamador bloquea primero el ticket para serializar emisión, reapertura y respuesta.
     row = await db.scalar(select(models.TicketSurvey).where(models.TicketSurvey.ticket_id == ticket.id))
@@ -36,15 +46,14 @@ async def queue_survey(db, ticket, request):
     row.attempts = 0
     row.next_attempt_at = now_utc()
     row.payload_encrypted = None
-    # El directorio app_accounts contiene identidades ficticias, no destinatarios autorizados.
-    example_account = await db.get(models.AppAccount, ticket.requester_user_id) if ticket.requester_user_id else None
+    block=await recipient_block(db,ticket)
     try:
         ensure_mail_configured()
     except ApiError:
         row.delivery_status = 'not_configured'
     else:
-        if example_account:
-            row.delivery_status = 'demo_recipient'
+        if block:
+            row.delivery_status = block
         else:
             row.payload_encrypted = encrypt(json.dumps({'email': ticket.requester_email,
                 'number': ticket.number, 'url': get_settings().frontend_url.rstrip('/')
@@ -123,9 +132,9 @@ async def deliver_pending(ticket_id=None, recipient=None):
         await db.refresh(row, with_for_update=True)
         if row.delivery_status != 'queued':
             return True
-        example_account = await db.get(models.AppAccount, ticket.requester_user_id) if ticket.requester_user_id else None
-        if example_account:
-            row.delivery_status = 'demo_recipient'
+        block=await recipient_block(db,ticket)
+        if block:
+            row.delivery_status = block
             row.payload_encrypted = None
         elif row.answered_at or row.revoked_at or as_utc(row.expires_at) <= now_utc() or ticket.status not in {'resolved', 'closed'}:
             row.delivery_status = 'cancelled'

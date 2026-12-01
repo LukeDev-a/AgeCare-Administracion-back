@@ -456,6 +456,13 @@ class TicketSurvey(Base):
 class TicketReply(Base):
     __tablename__ = "support_ticket_replies"
     id: Mapped[uuid.UUID] = pk()
+    source: Mapped[str] = mapped_column(String(12),default='console',server_default='legacy')
+    recorded_by_name: Mapped[str | None] = mapped_column(String(120),nullable=True)
+    mail_delivery_status: Mapped[str] = mapped_column(String(24),default='not_requested',server_default='not_requested')
+    mail_payload_encrypted: Mapped[str | None] = mapped_column(Text,nullable=True)
+    mail_attempts: Mapped[int] = mapped_column(Integer,default=0,server_default='0')
+    mail_message_id: Mapped[str | None] = mapped_column(String(254),nullable=True)
+    mail_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),nullable=True)
     ticket_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("support_tickets.id"), index=True)
     author_type: Mapped[str] = mapped_column(String(10))  # admin | user | system
     author_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
@@ -549,7 +556,13 @@ class ContentControl(Base):
 
 class CaregiverProfile(Base):
     __tablename__ = "marketplace_caregivers"
+    __table_args__ = (CheckConstraint("profession IN ('caregiver','doctor')", name='ck_professional_kind'),)
     id: Mapped[uuid.UUID] = pk()
+    profession: Mapped[str] = mapped_column(String(12), default='caregiver', server_default='caregiver')
+    registration_number: Mapped[str | None] = mapped_column(String(60), unique=True, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default='1')
+    app_account_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey('app_accounts.id'), unique=True, nullable=True)
+    application_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     name: Mapped[str] = mapped_column(String(120))
     email: Mapped[str] = mapped_column(String(254))
     zone: Mapped[str] = mapped_column(String(80), index=True)
@@ -567,6 +580,36 @@ class CaregiverProfile(Base):
     reviewed_by_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
+class CaregiverCertificate(Base):
+    __tablename__ = 'caregiver_certificates'
+    id: Mapped[uuid.UUID] = pk()
+    caregiver_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey('marketplace_caregivers.id'), index=True)
+    filename: Mapped[str] = mapped_column(String(120))
+    media_type: Mapped[str] = mapped_column(String(40))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    file_encrypted: Mapped[str] = mapped_column(Text)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_by_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = ts_now()
+
+
+class CareRequest(Base):
+    __tablename__ = 'care_requests'
+    __table_args__ = (CheckConstraint("status IN ('pending','accepted','rejected')",name='ck_care_request_status'),)
+    id: Mapped[uuid.UUID] = pk()
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('app_patients.id'),index=True)
+    caregiver_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('marketplace_caregivers.id'),index=True)
+    requester_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('app_accounts.id'),index=True)
+    message: Mapped[str] = mapped_column(String(1000))
+    status: Mapped[str] = mapped_column(String(12),default='pending')
+    version: Mapped[int] = mapped_column(Integer,default=1)
+    created_at: Mapped[datetime] = ts_now()
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),nullable=True)
+
+
 class Product(Base):
     __tablename__ = "marketplace_products"
     id: Mapped[uuid.UUID] = pk()
@@ -581,11 +624,27 @@ class Product(Base):
                                                  onupdate=func.now())
 
 
+class CaregiverReview(Base):
+    __tablename__ = "caregiver_reviews"
+    __table_args__ = (
+        UniqueConstraint("caregiver_id", "author_id", name="uq_caregiver_review_author"),
+        CheckConstraint("rating BETWEEN 1 AND 5", name="ck_caregiver_review_rating"),
+    )
+    id: Mapped[uuid.UUID] = pk()
+    caregiver_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("marketplace_caregivers.id"))
+    author_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app_accounts.id"))
+    rating: Mapped[int] = mapped_column(Integer)
+    comment: Mapped[str] = mapped_column(String(1000))
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = ts_now()
+
+
 class ModerationItem(Base):
     __tablename__ = "moderation_queue"
     id: Mapped[uuid.UUID] = pk()
     type: Mapped[str] = mapped_column(String(20), index=True)  # enum ModerationItemType
     content: Mapped[dict] = mapped_column(PortableJSON)
+    review_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("caregiver_reviews.id"), index=True)
     author_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     author_name: Mapped[str] = mapped_column(String(120))
     author_role: Mapped[str | None] = mapped_column(String(12), nullable=True)

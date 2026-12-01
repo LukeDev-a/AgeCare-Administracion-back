@@ -1,5 +1,21 @@
 # Modelo de datos para dbdiagram.io
 
+## Correo de tickets — 30nov2026
+
+DBML actual: **51 tablas, 515 columnas y 29 claves foráneas**.0029 agrega origen, registrador y estado/carga cifrada/intentos/referencia/fecha de correo a support_ticket_replies. Los mensajes anteriores conservan datos y reciben legacy/not_requested. Guía [tickets-correo-local.md](tickets-correo-local.md). Local0029; Neon0025. Las cifras inferiores son históricas.
+
+## Perfiles médicos — 30nov2026
+
+DBML actual: **51 tablas, 508 columnas y 29 claves foráneas**.0028 reutiliza marketplace_caregivers para perfiles profesionales diferenciados por profession; agrega registration_number único opcional y version. Los documentos y solicitudes mantienen sus relaciones; la aceptación médica añade role=doctor en app_memberships. Los perfiles previos conservan datos y reciben profession=caregiver. Guía [medicos-app-local.md](medicos-app-local.md). Local en0028; Neon permanece0025. Las cantidades de las secciones inferiores son históricas.
+
+## Solicitudes de cuidado — 30nov2026
+
+DBML actual: **51 tablas, 505 columnas y 29 claves foráneas**.0027 añade care_requests con tres relaciones a paciente, cuidadora y solicitante; estado/version/fecha de decisión. Aceptar crea una membresía en la tabla existente, sin nuevas cuentas ni fichas. Guía solicitudes-cuidado-local.md. Solo local migrado; Neon continúa0025.
+
+## Postulación de cuidadoras — 30nov2026
+
+DBML actual: **50 tablas, 496 columnas y 26 claves foráneas**.0026 incorpora asociación opcional única del perfil a app_accounts, huella de solicitud y caregiver_certificates con contenido cifrado y metadatos de revisión. Perfiles existentes conservados; no cuenta/suscripción nueva al postular. Ver cuidadoras-app-local.md. Local migrado, Neon pendiente0026.
+
 ## Ampliación de acceso a una ficha existente — 27nov2026
 
 DBML regenerado desde los modelos: **49 tablas, 482 columnas y 24 claves foráneas**. La migración0025 añade app_preview_invitations, relacionada con paciente, familiar invitante y cuenta aceptante. Conserva el directorio y todos los pagos; el acceso independiente del adulto usa app_preview_access de0024. Cola cifrada y token de un uso/48horas, sin contraseñas en la invitación. Véase cuentas-app-local.md. Las cifras de secciones anteriores son históricas.

@@ -13,6 +13,7 @@ from app.analytics_models import AnalyticsSource, UsageSession
 from app.audit import audit
 from app.config import get_settings
 from app.deps import Db
+from app.enums import RejectReason
 from app.errors import ApiError, conflict, invalid, not_found, unauthorized
 from app.payment_metrics import prices, PLAN_CODES, lock_payments
 from app.security import as_utc, now_utc, hash_password, verify_password, hash_refresh
@@ -122,10 +123,125 @@ async def current_access(request: Request,db: Db):
         models.AppPreviewAccess.session_hash == hash_refresh(token[7:])))
     if access is None or access.expires_at is None or as_utc(access.expires_at) <= now_utc():
         raise unauthorized('Tu sesión de la app expiró. Vuelve a ingresar.','APP_SESSION_EXPIRED')
+    request.state.app_account = await db.get(models.AppAccount,access.user_id)
     return access
 
 
 Access = Annotated[models.AppPreviewAccess,Depends(current_access)]
+
+
+class ReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    rating: int = Field(ge=1, le=5, strict=True)
+    comment: str = Field(min_length=1, max_length=1000)
+
+
+class ReviewReportIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: RejectReason
+
+
+async def review_profile(db, profile_id: UUID, *, lock: bool = False):
+    query = select(models.CaregiverProfile).where(
+        models.CaregiverProfile.id == profile_id,
+        models.CaregiverProfile.status == "approved",
+        models.CaregiverProfile.profession == "caregiver",
+    )
+    profile = await db.scalar(query.with_for_update() if lock else query)
+    if profile is None:
+        raise not_found()
+    return profile
+
+
+@router.get("/caregivers/{profile_id}/reviews")
+async def caregiver_reviews(profile_id: UUID, db: Db):
+    await review_profile(db, profile_id)
+    review = models.CaregiverReview
+    account = models.AppAccount
+    rows = await db.execute(
+        select(review, account.full_name)
+        .join(account, account.id == review.author_id)
+        .where(review.caregiver_id == profile_id, review.hidden.is_(False))
+        .order_by(review.created_at.desc(), review.id)
+        .limit(50)
+    )
+    return {"items": [
+        {"id": row.id, "author_name": " ".join(f"{part[0]}." for part in name.split()[:2]),
+         "rating": row.rating, "comment": row.comment}
+        for row, name in rows
+    ]}
+
+
+@router.post("/caregivers/{profile_id}/reviews", status_code=201)
+async def create_review(profile_id: UUID, body: ReviewIn, request: Request, db: Db, access: Access):
+    profile = await review_profile(db, profile_id, lock=True)
+    if not request.state.app_account.is_active or profile.app_account_id == access.user_id:
+        raise invalid("REVIEW_NOT_ALLOWED", "Esta cuenta no puede reseñar este perfil.")
+    review = models.CaregiverReview
+    existing = await db.scalar(select(review.id).where(
+        review.caregiver_id == profile_id, review.author_id == access.user_id,
+    ))
+    if existing is not None:
+        raise conflict("REVIEW_EXISTS", "Ya tienes una reseña para este perfil.")
+    row = review(caregiver_id=profile_id, author_id=access.user_id, rating=body.rating, comment=body.comment)
+    db.add(row)
+    await db.flush()
+    return {"id": row.id}
+
+
+@router.post("/reviews/{review_id}/report")
+async def report_review(review_id: UUID, body: ReviewReportIn, request: Request, db: Db, access: Access):
+    review = await db.get(models.CaregiverReview, review_id, with_for_update=True)
+    if review is None or review.hidden:
+        raise not_found()
+    profile = await review_profile(db, review.caregiver_id)
+    reporter = request.state.app_account
+    if not reporter.is_active or review.author_id == access.user_id:
+        raise invalid("REPORT_NOT_ALLOWED", "Esta cuenta no puede reportar esta reseña.")
+    item = models.ModerationItem
+    existing = await db.scalar(select(item.id).where(item.review_id == review_id, item.status == "pending"))
+    if existing is not None:
+        return {"id": existing}
+    author = await db.get(models.AppAccount, review.author_id)
+    row = item(
+        type="review",
+        status="pending",
+        review_id=review.id,
+        content={"text": review.comment, "rating": review.rating, "caregiver_name": profile.name},
+        author_user_id=author.id,
+        author_name=author.full_name,
+        reported_by={"user_id": str(reporter.id), "name": reporter.full_name},
+        report_reason=body.reason.value,
+    )
+    db.add(row)
+    await db.flush()
+    return {"id": row.id}
+
+from app.caregiver_applications import ApplicationIn, application_out, own_profile, submit
+from app.care_requests import CareRequestIn,CareDecisionIn,list_requests,create_request,decide
+
+@router.get('/care-requests')
+async def my_care_requests(db: Db,access: Access):
+    return await list_requests(db,access.user_id)
+
+@router.post('/care-requests',status_code=201)
+async def send_care_request(body:CareRequestIn,request:Request,db:Db,access:Access):
+    await lock_scenario(db)
+    return await create_request(db,request,access.user_id,body)
+
+@router.patch('/care-requests/{request_id}')
+async def decide_care_request(request_id:UUID,body:CareDecisionIn,request:Request,db:Db,access:Access):
+    await lock_scenario(db)
+    return await decide(db,request,access.user_id,request_id,body)
+
+@router.get('/caregiver-profile')
+async def caregiver_application(db: Db,access: Access):
+    return await application_out(db,await own_profile(db,access.user_id))
+
+@router.post('/caregiver-profile',status_code=201)
+async def submit_caregiver(body: ApplicationIn,request: Request,db: Db,access: Access):
+    await lock_scenario(db)
+    return await submit(db,request,access.user_id,body)
 
 
 async def user_out(db,user_id):
@@ -142,7 +258,13 @@ async def patient_rows(db,user_id):
         .order_by(models.AppPatient.created_at,models.AppPatient.id))).all()
     from app.preview_invitations import access_summary
     states=await access_summary(db,[p.id for p,m in rows])
-    return [dict(patient_id=str(p.id),full_name=p.full_name,role=m.role,is_owner=m.is_owner,access=states[p.id]) for p,m in rows]
+    ids=[p.id for p,m in rows]
+    circle=(await db.execute(select(models.AppMembership,models.AppAccount).join(models.AppAccount,
+        models.AppAccount.id==models.AppMembership.user_id).where(models.AppMembership.patient_id.in_(ids))
+        .order_by(models.AppAccount.full_name,models.AppAccount.id))).all() if ids else []
+    return [dict(patient_id=str(p.id),full_name=p.full_name,role=m.role,is_owner=m.is_owner,
+        access=states[p.id] if m.role=='family' and m.is_owner else {'state':'enabled' if states[p.id]['state']=='enabled' else 'none'},
+        circle=[dict(name=account.full_name,role=member.role,is_owner=member.is_owner) for member,account in circle if member.patient_id==p.id]) for p,m in rows]
 
 
 @router.get('/patients')
@@ -209,6 +331,7 @@ async def register(body: RegisterIn,request: Request,db: Db):
     await db.flush()
     await refresh_unified(db,at)
     await observe(db,user.id,at)
+    request.state.app_account = user
     await audit(db,request,'app_preview.register','app_accounts',user.id,
         after={'name':user.full_name,'source':'app_local','data_origin':'demo'})
     return dict(user=await user_out(db,user.id),access_token=token)

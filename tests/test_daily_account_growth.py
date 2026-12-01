@@ -144,10 +144,26 @@ async def test_horizon_all_29_batches_and_unique_human_names(db,monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_collision_rolls_back_entire_batch_and_does_not_advance_cursor(db):
+async def test_existing_email_is_preserved_and_new_batch_uses_another_address(db):
     await prepare_growth(db,NOW)
     _,email = identity(START,19)
     db.add(models.AppAccount(full_name='Cuenta conservada',email=email,is_active=True,created_at=NOW))
+    await db.commit()
+    await refresh_unified(db,boundary(START+timedelta(days=1)))
+    await db.commit()
+    assert await count(db,models.AppAccount) == 21
+    original = await db.scalar(select(models.AppAccount).where(models.AppAccount.email == email))
+    assert original.full_name == 'Cuenta conservada'
+    added = await db.get(models.AppAccount, identifier(START,19))
+    assert added.email != email and added.email.endswith('@gmail.com')
+    assert (await refresh_unified(db,boundary(START+timedelta(days=1))))['status'] == 'current'
+    assert await count(db,models.AppAccount) == 21
+
+
+@pytest.mark.asyncio
+async def test_id_collision_rolls_back_entire_batch_and_does_not_advance_cursor(db):
+    await prepare_growth(db,NOW)
+    db.add(models.AppAccount(id=identifier(START,19),full_name='Cuenta conservada',email='conservada@example.test',is_active=True,created_at=NOW))
     await db.commit()
     with pytest.raises(ValueError,match='GROWTH_EXISTING_BATCH_CONFLICT'):
         await refresh_unified(db,boundary(START+timedelta(days=1)))

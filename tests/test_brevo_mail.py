@@ -69,6 +69,7 @@ def test_https_transport_payload_tls_errors_and_connection_close(brevo, monkeypa
     message['From'] = 'AgeCare <tests@wellq.co.uk>'
     message['To'] = 'Destinatario <recipient@example.com>'
     message['Subject'] = 'Invitación de prueba'
+    message['Reply-To']='Soporte <support@example.com>'
     message.set_content('Texto con acentos y enlace de prueba')
     if status == 201:
         brevo_mail.send_message_brevo(message)
@@ -81,6 +82,7 @@ def test_https_transport_payload_tls_errors_and_connection_close(brevo, monkeypa
     assert (method, path) == ('POST', '/v3/smtp/email')
     assert payload['sender'] == {'name': 'AgeCare', 'email': 'tests@wellq.co.uk'}
     assert payload['to'] == [{'name': 'Destinatario', 'email': 'recipient@example.com'}]
+    assert payload['replyTo']=={'name':'Soporte','email':'support@example.com'}
     assert payload['textContent'] == message.get_content()
     assert headers['api-key'] == brevo.brevo_api_key
     assert calls[-1] == 'closed'

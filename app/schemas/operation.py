@@ -1,6 +1,7 @@
 """Esquemas de contenido, marketplace y moderación."""
 from datetime import datetime
 from uuid import UUID
+from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl, StrictBool, field_validator, model_validator
 
@@ -77,7 +78,24 @@ class ContentScheduleWithoutAudioIn(ContentPublishWithoutAudioIn):
 
 
 # ---- Marketplace ----
+class CaregiverPublicOut(BaseModel):
+    profession: Literal['caregiver','doctor'] = 'caregiver'
+    accepts_requests: bool = False
+    caregiver_id: UUID
+    name: str
+    zone: str
+    specialties: list[str]
+    languages: list[str]
+    certifications_count: int
+    certifications_verified: bool
+    rating_avg: float | None
+    reviews_count: int
+
+
 class CaregiverOut(BaseModel):
+    profession: Literal['caregiver','doctor'] = 'caregiver'
+    registration_number: str | None = None
+    version: int = 1
     caregiver_id: UUID
     name: str
     zone: str
@@ -94,9 +112,26 @@ class CaregiverOut(BaseModel):
 
 
 class CaregiverPatchIn(BaseModel):
+    model_config = {'extra':'forbid'}
     status: CaregiverStatus | None = None
+    profile_version: int | None = Field(default=None, ge=1, strict=True)
+    decision_confirmed: StrictBool | None = None
     reason: str | None = Field(default=None, min_length=10, max_length=1000)
     internal_note: str | None = Field(default=None, max_length=2000)
+    certificate_id: UUID | None = None
+    certificate_version: int | None = Field(default=None,ge=1)
+    certificate_verified: StrictBool | None = None
+    verification_confirmed: StrictBool | None = None
+    verification_note: str | None = Field(default=None,min_length=5,max_length=500)
+
+    @model_validator(mode='after')
+    def certificate_fields(self):
+        fields=('certificate_id','certificate_version','certificate_verified','verification_confirmed','verification_note')
+        if any(getattr(self,f) is not None for f in fields):
+            if any(getattr(self,f) is None for f in fields) or not self.verification_confirmed or self.status is not None or self.internal_note is not None:
+                raise ValueError('Confirma la revisión del certificado con versión y motivo, en una operación separada.')
+            if len(self.verification_note.strip())<5: raise ValueError('Explica el resultado de la revisión.')
+        return self
 
 
 class ProductOut(BaseModel):

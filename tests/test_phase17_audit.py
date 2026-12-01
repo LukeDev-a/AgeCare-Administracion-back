@@ -104,7 +104,8 @@ async def test_historical_actor_survives_permanent_account_deletion(client, audi
     assert (await client.delete(BASE + '/users/' + str(identity), headers=headers)).status_code == 204
     result = (await client.get(BASE + '/audit-log', headers=headers, params={'actor_id': str(identity)})).json()
     assert result['total'] == 1
-    assert result['items'][0]['actor'] == {'admin_id': str(identity), 'name': 'Nombre eliminado', 'role': 'editor'}
+    assert result['items'][0]['actor'] == {'admin_id': str(identity), 'name': 'Nombre eliminado', 'role': 'editor',
+        'app_account_id':None,'identity_recovered':False}
 
 
 async def test_read_masks_legacy_secrets_and_drops_untrusted_metadata(client, audit_env):

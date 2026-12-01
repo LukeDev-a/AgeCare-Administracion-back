@@ -29,7 +29,11 @@ def send_message_brevo(message):
     name, email = parseaddr(str(message['From']))
     recipients = [{'email': address, **({'name': recipient_name} if recipient_name else {})}
                   for recipient_name, address in getaddresses(message.get_all('To', []))]
-    request_brevo('POST', '/v3/smtp/email', {
+    payload={
         'sender': {'email': email, **({'name': name} if name else {})},
         'to': recipients, 'subject': str(message['Subject']), 'textContent': message.get_content(),
-    })
+    }
+    if message['Reply-To']:
+        reply_name,reply_email=parseaddr(str(message['Reply-To']))
+        payload['replyTo']={'email':reply_email,**({'name':reply_name} if reply_name else {})}
+    return request_brevo('POST','/v3/smtp/email',payload)

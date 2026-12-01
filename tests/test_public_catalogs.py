@@ -75,11 +75,57 @@ async def test_public_feed_redacts_internal_fields_and_audio_follows_publication
     assert (await client.get(BASE + '/content/items')).status_code == 401
 
 
-@pytest.mark.parametrize('path', ['/marketplace/products', '/content/feed', '/content/items/00000000-0000-0000-0000-000000000001/audio'])
+@pytest.mark.parametrize('path', ['/marketplace/caregivers', '/marketplace/products', '/content/feed', '/content/items/00000000-0000-0000-0000-000000000001/audio'])
 async def test_catalog_invalid_credentials_do_not_fall_back_to_public(client, path):
     assert (await client.get(BASE + path, headers={'Authorization': 'Bearer invalid'})).status_code == 401
 
 
-@pytest.mark.parametrize('path', ['/marketplace/products', '/content/feed'])
+@pytest.mark.parametrize('path', ['/marketplace/caregivers', '/marketplace/products', '/content/feed'])
 async def test_catalog_keeps_staff_role_checks(client, analyst_headers, path):
     assert (await client.get(BASE + path, headers=analyst_headers)).status_code == 403
+
+
+async def test_public_caregivers_follow_approval_and_hide_internal_data(client, admin_headers):
+    marker = 'Perfil ' + uuid4().hex
+    async with database.get_session_factory()() as db:
+        row = models.CaregiverProfile(name=marker,email=uuid4().hex+'@example.test',zone='Zona pública',
+            specialties=['Movilidad'],languages=['es'],certifications_count=2,certifications_verified=True,
+            rating_avg=None,reviews_count=0,status='pending',internal_note='NOTA PRIVADA',
+            reviewed_by_name='PERSONAL INTERNO',status_reason='MOTIVO INTERNO')
+        db.add(row); await db.commit(); item_id = str(row.id); email = row.email
+    path = BASE + '/marketplace/caregivers'
+    async def get():
+        return await client.get(path,params={'caregiver_id':item_id})
+    assert (await get()).json()['total'] == 0
+    assert (await client.get(path,params={'status':'pending'})).status_code == 403
+    endpoint = path + '/' + item_id
+    assert (await client.patch(endpoint,json={'status':'approved'})).status_code == 401
+    assert (await client.patch(endpoint,headers=admin_headers,json={'status':'approved'})).status_code == 200
+    response = await get()
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    public = response.json()['items'][0]
+    assert set(public) == {'profession','accepts_requests','caregiver_id','name','zone','specialties','languages','certifications_count',
+                           'certifications_verified','rating_avg','reviews_count'}
+    assert public['name'] == marker and public['rating_avg'] is None
+    assert 'PRIVADA' not in response.text and 'INTERNO' not in response.text and email not in response.text
+    assert (await client.get(path,params={'q':email})).json()['total'] == 0
+    staff = (await client.get(path,headers=admin_headers,params={'caregiver_id':item_id})).json()['items'][0]
+    assert staff['internal_note'] == 'NOTA PRIVADA'
+    assert (await client.patch(endpoint,headers=admin_headers,json={'status':'suspended','reason':'Revisión administrativa pendiente'})).status_code == 200
+    assert (await get()).json()['items'] == []
+
+
+async def test_public_caregiver_specialty_filter_precedes_pagination(client):
+    zone = uuid4().hex
+    async with database.get_session_factory()() as db:
+        for index, specialty in enumerate(['Otra','Movilidad','Otra','Movilidad']):
+            db.add(models.CaregiverProfile(name=f'Perfil {index}',email=uuid4().hex+'@example.test',zone=zone,
+                specialties=[specialty],languages=['es'],certifications_verified=True,status='approved'))
+        await db.commit()
+    pages = []
+    for page in (1,2):
+        result = await client.get(BASE+'/marketplace/caregivers',params={'zone':zone,'specialty':'movilidad','page_size':1,'page':page})
+        assert result.status_code == 200 and result.json()['total'] == 2
+        assert len(result.json()['items']) == 1
+        pages.append(result.json()['items'][0]['caregiver_id'])
+    assert len(set(pages)) == 2

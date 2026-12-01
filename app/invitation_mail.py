@@ -64,9 +64,9 @@ def send_smtp(payload: dict):
 def send_message(message):
     ensure_mail_configured()
     if get_settings().mail_provider == 'brevo':
-        send_message_brevo(message)
+        return send_message_brevo(message)
     else:
-        send_message_smtp(message)
+        return send_message_smtp(message)
 
 
 def send_message_smtp(message):

@@ -29,6 +29,7 @@ async def setup(monkeypatch):
     monkeypatch.setattr(database, '_session_factory', factory)
     monkeypatch.setattr(get_settings(), 'smtp_host', 'localhost')
     monkeypatch.setattr(get_settings(), 'mail_from', 'tests@example.org')
+    monkeypatch.setattr(ticket_surveys,'send_survey',lambda payload:None)
     headers = {}
     async with factory() as db:
         for role in ('admin', 'support', 'analyst', 'editor', 'moderator'):
@@ -147,7 +148,7 @@ async def test_missing_mail_preserves_resolution_and_can_retry(setup, monkeypatc
     detail = (await client.get(f'{BASE}/tickets/{tid}', headers=headers['support'])).json()
     assert detail['status'] == 'resolved' and detail['survey']['delivery_status'] == 'not_configured'
     monkeypatch.setattr(get_settings(), 'smtp_host', 'localhost')
-    assert (await client.post(f'{BASE}/tickets/{tid}/survey', headers=headers['support'])).json()['delivery_status'] == 'queued'
+    assert (await client.post(f'{BASE}/tickets/{tid}/survey', headers=headers['support'])).json()['delivery_status'] == 'sent'
 
 
 async def test_mail_retries_without_network(setup, monkeypatch):
@@ -168,7 +169,7 @@ async def test_mail_retries_without_network(setup, monkeypatch):
         assert row.delivery_status == 'failed' and row.payload_encrypted is None
 
 
-async def test_fictitious_directory_address_never_queues_email(setup):
+async def test_fictitious_directory_address_never_queues_email(setup,monkeypatch):
     client, headers, factory = setup
     async with factory() as db:
         account = models.AppAccount(full_name='Ejemplo autorizado', email='example@gmail.com', is_active=True)
@@ -180,6 +181,9 @@ async def test_fictitious_directory_address_never_queues_email(setup):
     assert (await client.patch(f'{BASE}/tickets/{tid}', headers=headers['support'], json={'status': 'resolved'})).status_code == 200
     detail = (await client.get(f'{BASE}/tickets/{tid}', headers=headers['support'])).json()
     assert detail['survey']['delivery_status'] == 'demo_recipient'
+    sent=[];monkeypatch.setattr(ticket_surveys,'send_survey',lambda payload:sent.append(payload))
+    assert (await client.post(f'{BASE}/tickets/{tid}/survey',headers=headers['support'])).json()['delivery_status']=='demo_recipient'
+    assert sent==[]
     assert not await ticket_surveys.deliver_pending()
 
 
@@ -195,3 +199,70 @@ async def test_targeted_delivery_leaves_other_surveys_queued(setup, monkeypatch)
     async with factory() as db:
         rows = {str(row.ticket_id): row.delivery_status for row in await db.scalars(select(models.TicketSurvey))}
         assert rows == {other_id: 'queued', target_id: 'sent'}
+
+
+async def app_recipient_ticket(setup):
+    client,headers,factory=setup
+    async with factory() as db:
+        account=models.AppAccount(full_name='Persona registrada desde la app',email='persona@example.org',is_active=True)
+        db.add(account);await db.flush()
+        db.add(models.AppPreviewAccess(user_id=account.id,password_hash='hash-de-prueba',failed_attempts=0))
+        ticket=models.Ticket(number=9100,subject='Consulta desde la app',description='Solicitud de prueba',
+            requester_user_id=account.id,requester_name=account.full_name,requester_email=account.email,
+            category='other',priority='medium',status='open',channel='app')
+        db.add(ticket);await db.flush();tid=str(ticket.id);account_id=account.id;await db.commit()
+    result=await client.patch(f'{BASE}/tickets/{tid}',headers=headers['support'],json={'status':'resolved'})
+    assert result.status_code==200,result.text
+    return tid,account_id
+
+
+async def test_app_registered_account_can_receive_survey_and_explicit_retry_recovers_old_block(setup,monkeypatch):
+    client,headers,factory=setup
+    tid,_=await app_recipient_ticket(setup)
+    async with factory() as db:
+        row=await db.scalar(select(models.TicketSurvey).where(models.TicketSurvey.ticket_id==UUID(tid)))
+        assert row.delivery_status=='queued' and row.payload_encrypted
+        # Estado anterior al ajuste: el botón debe permitir recuperarlo sin tocar el ticket.
+        row.delivery_status='demo_recipient';row.payload_encrypted=None;await db.commit()
+    sent=[];monkeypatch.setattr(ticket_surveys,'send_survey',lambda payload:sent.append(payload))
+    response=await client.post(f'{BASE}/tickets/{tid}/survey',headers=headers['support'])
+    assert response.status_code==200 and response.json()['delivery_status']=='sent'
+    assert len(sent)==1 and sent[0]['email']=='persona@example.org'
+    assert (await client.post(f'{BASE}/tickets/{tid}/survey',headers=headers['support'])).json()['delivery_status']=='sent'
+    assert len(sent)==1
+    token=parse_qs(urlsplit(sent[0]['url']).fragment)['token'][0]
+    answered=await client.post(f'{BASE}/surveys/answer',json={'token':token,'score':5,'resolution':'yes'})
+    assert answered.status_code==200
+    async with factory() as db:
+        assert (await db.get(models.Ticket,UUID(tid))).csat_score==5
+
+
+@pytest.mark.parametrize('change,expected',[('inactive','recipient_unavailable'),('email','recipient_unavailable'),('no_access','demo_recipient')])
+async def test_delivery_rechecks_recipient_before_mail(setup,monkeypatch,change,expected):
+    _,_,factory=setup
+    tid,account_id=await app_recipient_ticket(setup)
+    async with factory() as db:
+        account=await db.get(models.AppAccount,account_id)
+        if change=='inactive':account.is_active=False
+        if change=='email':account.email='nuevo@example.org'
+        if change=='no_access':await db.delete(await db.get(models.AppPreviewAccess,account_id))
+        await db.commit()
+    sent=[];monkeypatch.setattr(ticket_surveys,'send_survey',lambda payload:sent.append(payload))
+    assert await ticket_surveys.deliver_pending(ticket_id=UUID(tid))
+    assert sent==[]
+    async with factory() as db:
+        row=await db.scalar(select(models.TicketSurvey).where(models.TicketSurvey.ticket_id==UUID(tid)))
+        assert row.delivery_status==expected and row.payload_encrypted is None
+
+
+async def test_survey_button_delivers_only_its_ticket_with_worker_disabled(setup,monkeypatch):
+    client,headers,factory=setup
+    other_id,_=await prepared(setup)
+    target_id,_=await prepared(setup)
+    monkeypatch.setattr(get_settings(),'mail_worker_enabled',False)
+    sent=[];monkeypatch.setattr(ticket_surveys,'send_survey',lambda payload:sent.append(payload))
+    response=await client.post(f'{BASE}/tickets/{target_id}/survey',headers=headers['support'])
+    assert response.json()['delivery_status']=='sent' and len(sent)==1
+    async with factory() as db:
+        states={str(row.ticket_id):row.delivery_status for row in await db.scalars(select(models.TicketSurvey))}
+        assert states=={other_id:'queued',target_id:'sent'}

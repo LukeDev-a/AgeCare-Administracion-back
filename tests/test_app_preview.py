@@ -10,7 +10,7 @@ from app.analytics_models import AnalyticsSource, UsageSession
 from app.config import get_settings
 from app.database import Base, get_db
 from app.main import app
-from app.security import now_utc, hash_refresh
+from app.security import create_access_token, now_utc, hash_refresh
 from app.unified_analytics import refresh_unified
 from app.linked_cohorts import linked_funnel
 from app.routers import metrics_commercial
@@ -55,6 +55,44 @@ async def registration(client,email='persona@example.com'):
     response = await client.post(BASE+'/register',json=dict(full_name='Persona de Prueba',email=email,password=PASSWORD))
     assert response.status_code==201,response.text
     return response.json(),{'Authorization':'Bearer '+response.json()['access_token']}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_mobile_review_report_applies_console_decision(preview, decision):
+    client, factory = preview
+    _, author = await registration(client)
+    _, reporter = await registration(client, "reporter@example.com")
+    async with factory() as db:
+        profile = models.CaregiverProfile(
+            name="Cuidadora de prueba", email="caregiver@example.com", zone="Santiago", status="approved",
+        )
+        moderator = models.AdminUser(full_name="Moderador", email="moderator@example.com", role="moderator")
+        db.add_all([profile, moderator])
+        await db.commit()
+    admin = {"Authorization": f"Bearer {create_access_token(moderator.id, 'moderator')}"}
+    reviews = f"{BASE}/caregivers/{profile.id}/reviews"
+    created = await client.post(reviews, headers=author, json={"rating": 5, "comment": "Reseña de prueba"})
+    assert created.status_code == 201, created.text
+    review_id = created.json()["id"]
+    report = f"{BASE}/reviews/{review_id}/report"
+    assert (await client.post(report, json={"reason": "spam"})).status_code == 401
+    sent = await client.post(report, headers=reporter, json={"reason": "spam"})
+    assert sent.status_code == 200, sent.text
+    repeated = await client.post(report, headers=reporter, json={"reason": "spam"})
+    assert repeated.json() == sent.json()
+
+    queue = "/api/v1/admin/moderation/queue"
+    pending = await client.get(queue, headers=admin, params={"type": "review"})
+    assert pending.status_code == 200, pending.text
+    assert [item["id"] for item in pending.json()["items"]] == [sent.json()["id"]]
+    assert [row["id"] for row in (await client.get(reviews)).json()["items"]] == [review_id]
+    body = {"reason_code": "spam"} if decision == "reject" else {}
+    resolved = await client.post(f"{queue}/{sent.json()['id']}/{decision}", headers=admin, json=body)
+    assert resolved.status_code == 200, resolved.text
+    assert [row["id"] for row in (await client.get(reviews)).json()["items"]] == (
+        [] if decision == "reject" else [review_id]
+    )
 
 
 @pytest.mark.asyncio

@@ -1,16 +1,17 @@
 """Secciones 6 (KPIs de soporte) y 8 — Tickets de soporte."""
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID,NAMESPACE_URL,uuid5
 
 from fastapi import APIRouter, Query, Request, Response
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select,text
 
 from app import models
 from app.audit import audit
 from app.deps import Db, require
 from app.enums import (CATEGORY_NAMES, WRITE, AppRole, TicketCategory, TicketChannel, TicketPriority,
                        TicketStatus)
-from app.errors import ApiError, conflict, not_found
+from app.errors import ApiError, conflict, not_found,invalid,forbidden
+from app.app_support import support_reader,AppTicketCreateIn,AppReplyCreateIn,AppTicketOut,AppTicketDetailOut,app_ticket_out
 from app.end_users_demo import demo_available
 from app.schemas.common import Page
 from app.schemas.support import (Assignee, ByCategoryOut, CategoryRow, Csat, ReplyCreateIn,
@@ -18,7 +19,9 @@ from app.schemas.support import (Assignee, ByCategoryOut, CategoryRow, Csat, Rep
                                  TicketCreateIn, TicketDetailOut, TicketOut, TicketPatchIn, SupportAgentOut)
 from app.security import now_utc
 from app.schemas.support import SurveyAnswerIn, SurveyDeliveryOut, SurveyPublicOut, SurveyTokenIn
-from app.ticket_surveys import available_survey, answer_survey, queue_survey, revoke_survey
+from app.schemas.support import AdminReplyOut,ReplyMailRetryIn
+from app.ticket_reply_mail import prepare_reply_email,deliver_reply_email
+from app.ticket_surveys import available_survey, answer_survey, queue_survey, revoke_survey,deliver_pending
 
 router = APIRouter(prefix="/support", tags=["Soporte"])
 
@@ -123,8 +126,9 @@ async def by_category(db: Db, days: int = Query(default=30, ge=1, le=365)):
 
 
 # ---------- 8.1 Listar ----------
-@router.get("/tickets", response_model=Page[TicketOut], dependencies=[require("support")])
+@router.get("/tickets", response_model=Page[TicketOut] | Page[AppTicketOut])
 async def list_tickets(db: Db,
+                       actor: models.AdminUser | models.AppAccount = support_reader(),
                        status_f: TicketStatus | None = Query(default=None, alias="status"),
                        priority: TicketPriority | None = None,
                        category: TicketCategory | None = None,
@@ -135,6 +139,8 @@ async def list_tickets(db: Db,
                        page: int = Query(default=1, ge=1),
                        page_size: int = Query(default=25, ge=1, le=100)):
     stmt = select(models.Ticket)
+    mobile=isinstance(actor,models.AppAccount)
+    if mobile:stmt=stmt.where(models.Ticket.requester_user_id==actor.id)
     if status_f:
         stmt = stmt.where(models.Ticket.status == status_f)
     if priority:
@@ -162,7 +168,8 @@ async def list_tickets(db: Db,
     stmt = stmt.order_by(col.desc() if order.startswith("-") else col.asc(), models.Ticket.id)
     total = (await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))).scalar_one()
     rows = (await db.execute(stmt.offset((page - 1) * page_size).limit(page_size))).scalars().all()
-    return Page(items=[_ticket_out(t) for t in rows], page=page, page_size=page_size, total=total)
+    if mobile:return Page[AppTicketOut](items=[app_ticket_out(t) for t in rows],page=page,page_size=page_size,total=total)
+    return Page[TicketOut](items=[_ticket_out(t) for t in rows], page=page, page_size=page_size, total=total)
 
 
 async def _get_ticket(db, ticket_id: str, lock=False) -> models.Ticket:
@@ -184,9 +191,12 @@ async def _get_ticket(db, ticket_id: str, lock=False) -> models.Ticket:
 
 
 # ---------- 8.2 Detalle ----------
-@router.get("/tickets/{ticket_id}", response_model=TicketDetailOut, dependencies=[require("support")])
-async def ticket_detail(ticket_id: str, db: Db):
+@router.get("/tickets/{ticket_id}", response_model=TicketDetailOut | AppTicketDetailOut)
+async def ticket_detail(ticket_id: str, db: Db,actor: models.AdminUser | models.AppAccount = support_reader()):
     t = await _get_ticket(db, ticket_id)
+    if isinstance(actor,models.AppAccount):
+        if t.requester_user_id!=actor.id:raise not_found()
+        return app_ticket_out(t,detail=True)
     replies = (await db.execute(select(func.count()).select_from(models.TicketReply)
                                 .where(models.TicketReply.ticket_id == t.id))).scalar_one()
     base = _ticket_out(t).model_dump()
@@ -201,27 +211,44 @@ async def ticket_detail(ticket_id: str, db: Db):
 
 
 # ---------- 8.3 Crear ----------
-@router.post("/tickets", response_model=TicketOut, status_code=201)
-async def create_ticket(body: TicketCreateIn, request: Request, db: Db,
-                        admin: models.AdminUser = require("support", write=True)):
-    # El directorio local conserva su habilitación; no sustituye identidades móviles.
-    # Un ticket anterior nunca acredita que el solicitante tenga cuenta.
-    email = str(body.user_email).strip().lower()
-    account = None
-    roles = []
-    if demo_available():
+@router.post("/tickets", response_model=TicketOut | AppTicketOut, status_code=201)
+async def create_ticket(body: TicketCreateIn | AppTicketCreateIn, request: Request, db: Db,
+                        actor: models.AdminUser | models.AppAccount = support_reader()):
+    mobile=isinstance(actor,models.AppAccount)
+    if not mobile and actor.role not in WRITE['support']:raise forbidden()
+    if db.get_bind().dialect.name=='postgresql':
+        await db.execute(text('SELECT pg_advisory_xact_lock(724008,1)'))
+    if mobile:
+        if not isinstance(body,AppTicketCreateIn):raise invalid('INVALID_APP_TICKET','La solicitud debe utilizar los datos de tu propia cuenta.')
+        if not body.confirmed:raise invalid('CONFIRMATION_REQUIRED','Confirma el envío de la solicitud.')
+        key=uuid5(NAMESPACE_URL,f'app-support:{actor.id}:{body.request_id}')
+        previous=await db.get(models.Ticket,key)
+        if previous is not None:
+            if previous.requester_user_id!=actor.id or previous.channel!='app' or (previous.subject,previous.description,previous.category)!=(body.subject,body.description,body.category):
+                raise conflict('REQUEST_CONFLICT','La solicitud ya se envió con otros datos. Abre un formulario nuevo.')
+            return app_ticket_out(previous)
+        account=actor
+        roles=sorted(set(await db.scalars(select(models.AppMembership.role).where(models.AppMembership.user_id==actor.id))))
+        email=actor.email
+    else:
+        if not isinstance(body,TicketCreateIn):raise invalid('INVALID_TICKET','Indica el correo de quien solicita ayuda.')
+        # Un ticket anterior nunca acredita que el solicitante tenga cuenta.
+        email = str(body.user_email).strip().lower()
+        account = None
+        roles = []
+    if not mobile and demo_available():
         matches = (await db.scalars(select(models.AppAccount)
             .where(func.lower(models.AppAccount.email) == email).limit(2))).all()
         if len(matches) == 1:
             account = matches[0]
             roles = sorted(set(await db.scalars(select(models.AppMembership.role)
                 .where(models.AppMembership.user_id == account.id))))
-    if account is None and not body.confirm_unlinked:
+    if not mobile and account is None and not body.confirm_unlinked:
         raise ApiError(404, "USER_NOT_FOUND",
                        "No pudimos asociar el correo a una cuenta del directorio. Revisa el correo "
                        "o confirma la creación del ticket sin vincular una cuenta.")
     next_number = ((await db.execute(select(func.max(models.Ticket.number)))).scalar_one() or 1000) + 1
-    t = models.Ticket(number=next_number, subject=body.subject, description=body.description,
+    t = models.Ticket(**({'id':key} if mobile else {}),number=next_number, subject=body.subject, description=body.description,
                       requester_user_id=account.id if account else None,
                       requester_name=account.full_name if account else email.split("@")[0],
                       requester_email=email,
@@ -229,13 +256,14 @@ async def create_ticket(body: TicketCreateIn, request: Request, db: Db,
                       requester_plan=None,
                       requester_context={'roles': {role: True for role in roles},
                           'account_state': 'Activa' if account.is_active else 'Inactiva'} if account else None,
-                      category=body.category, priority=body.priority,
-                      status=TicketStatus.open, channel=body.channel)
+                      category=body.category, priority=TicketPriority.medium if mobile else body.priority,
+                      status=TicketStatus.open, channel=TicketChannel.app if mobile else body.channel)
     db.add(t)
     await db.flush()
     await db.refresh(t)
     await audit(db, request, "ticket.create", "ticket", t.id, after={"number": t.number})
-    return _ticket_out(t)
+    if mobile:await db.commit()
+    return app_ticket_out(t) if mobile else _ticket_out(t)
 
 
 # ---------- 8.4 Actualizar ----------
@@ -285,7 +313,14 @@ async def retry_survey(ticket_id: str, request: Request, db: Db,
         raise conflict('TICKET_NOT_RESOLVED', 'La encuesta está disponible para tickets resueltos o cerrados.')
     if t.csat_score is not None:
         raise conflict('SURVEY_ANSWERED', 'La encuesta ya fue respondida.')
-    return SurveyDeliveryOut.model_validate(await queue_survey(db, t, request))
+    row=await queue_survey(db,t,request)
+    # Este botón autoriza un intento de esa encuesta, sin liberar otras colas.
+    ticket_uuid=t.id;recipient=t.requester_email
+    await db.commit()
+    if row.delivery_status=='queued':
+        await deliver_pending(ticket_id=ticket_uuid,recipient=recipient)
+        await db.refresh(row)
+    return SurveyDeliveryOut.model_validate(row)
 
 
 @router.post('/surveys/inspect', response_model=SurveyPublicOut)
@@ -304,33 +339,94 @@ async def submit_survey(body: SurveyAnswerIn, request: Request, response: Respon
 
 
 # ---------- 8.5 Responder ----------
-@router.post("/tickets/{ticket_id}/replies", response_model=ReplyOut, status_code=201)
-async def create_reply(ticket_id: str, body: ReplyCreateIn, request: Request, db: Db,
-                       admin: models.AdminUser = require("support", write=True)):
-    t = await _get_ticket(db, ticket_id)
+@router.post("/tickets/{ticket_id}/replies", response_model=AdminReplyOut | ReplyOut, status_code=201)
+async def create_reply(ticket_id: str, body: AppReplyCreateIn | ReplyCreateIn | ReplyMailRetryIn, request: Request, db: Db,
+                       actor: models.AdminUser | models.AppAccount = support_reader()):
+    mobile=isinstance(actor,models.AppAccount)
+    if not mobile and actor.role not in WRITE['support']:raise forbidden()
+    t = await _get_ticket(db, ticket_id,lock=True)
+    if mobile and t.requester_user_id!=actor.id:raise not_found()
+    if isinstance(body,ReplyMailRetryIn):
+        if mobile:raise forbidden()
+        if not body.confirmed:raise invalid('CONFIRMATION_REQUIRED','Confirma el reintento de envío.')
+        reply=await db.scalar(select(models.TicketReply).where(models.TicketReply.id==body.retry_email_id,
+            models.TicketReply.ticket_id==t.id).with_for_update())
+        if reply is None:raise not_found()
+        if reply.mail_delivery_status=='sent':return AdminReplyOut.model_validate(reply)
+        if reply.mail_delivery_status=='sending':raise conflict('MAIL_IN_PROGRESS','El envío está en curso o su resultado requiere comprobación; no se repetirá automáticamente.')
+        if reply.mail_delivery_status=='not_requested':raise invalid('EMAIL_NOT_REQUESTED','Este mensaje se guardó sin envío por correo.')
+        await prepare_reply_email(db,t,reply)
+        await audit(db,request,'ticket.email_retry','ticket',t.id,after={'reply_id':str(reply.id),'delivery_status':reply.mail_delivery_status})
+        await db.commit()
+        if reply.mail_delivery_status=='queued':
+            await deliver_reply_email(reply.id,request);await db.refresh(reply)
+        return AdminReplyOut.model_validate(reply)
+    if mobile:
+        if not isinstance(body,AppReplyCreateIn):raise invalid('INVALID_APP_REPLY','Envía el mensaje desde tu propia cuenta, sin campos internos.')
+        key=uuid5(NAMESPACE_URL,f'app-support-reply:{actor.id}:{t.id}:{body.request_id}')
+        previous=await db.get(models.TicketReply,key)
+        if previous is not None:
+            if previous.ticket_id!=t.id or previous.author_id!=actor.id or previous.body!=body.body or previous.internal or previous.author_type!='user':
+                raise conflict('REQUEST_CONFLICT','Este envío ya corresponde a otro mensaje. Actualiza antes de continuar.')
+            return ReplyOut.model_validate(previous)
+    else:
+        if not isinstance(body,ReplyCreateIn):raise invalid('INVALID_REPLY','Utiliza el formulario de respuesta del personal.')
+        if body.source=='email' and (body.internal or body.send_email):raise invalid('INVALID_EMAIL_MESSAGE','Registrar un correo recibido no puede enviarlo ni convertirlo en nota interna.')
+        if body.send_email and body.internal:raise invalid('INVALID_EMAIL_MESSAGE','Las notas internas nunca se envían por correo.')
+        if body.send_email or body.source=='email':
+            if body.request_id is None or not body.confirmed:raise invalid('CONFIRMATION_REQUIRED','Confirma la operación con un identificador de envío.')
+        if body.request_id is not None:
+            key=uuid5(NAMESPACE_URL,f'admin-support-reply:{actor.id}:{t.id}:{body.request_id}')
+            previous=await db.get(models.TicketReply,key)
+            if previous is not None:
+                if (previous.body,previous.internal,previous.source,previous.mail_delivery_status!='not_requested')!=(body.body,body.internal,body.source,body.send_email):
+                    raise conflict('REQUEST_CONFLICT','Este intento ya guardó otro mensaje. Actualiza antes de continuar.')
+                return AdminReplyOut.model_validate(previous)
     if TicketStatus(t.status) == TicketStatus.closed:
         raise conflict("TICKET_CLOSED", "El ticket está cerrado y no admite nuevas respuestas.")
-    reply = models.TicketReply(ticket_id=t.id, author_type="admin", author_id=admin.id,
-                               author_name=admin.full_name, body=body.body, internal=body.internal)
+    before={'status':t.status}
+    internal=False if mobile else body.internal
+    incoming=not mobile and body.source=='email'
+    reply = models.TicketReply(**({'id':key} if mobile or body.request_id is not None else {}),ticket_id=t.id,
+        author_type='user' if mobile or incoming else 'admin',
+        author_id=t.requester_user_id if incoming else actor.id,author_name=t.requester_name if incoming else actor.full_name,
+        source='app' if mobile else body.source,recorded_by_name=actor.full_name if incoming else None,
+        body=body.body,internal=internal)
     db.add(reply)
-    if not body.internal and t.first_response_at is None:
+    if (mobile or incoming) and t.status in (TicketStatus.waiting_user,TicketStatus.resolved):
+        if t.status==TicketStatus.resolved:
+            t.resolved_at=None
+            await revoke_survey(db,t)
+        t.status=TicketStatus.in_progress
+    if not mobile and not incoming and not internal and t.first_response_at is None:
         t.first_response_at = now_utc()  # KPI de primera respuesta (6.3)
+    t.updated_at=now_utc()
     await db.flush()
-    await audit(db, request, "ticket.reply", "ticket", t.id, after={"internal": body.internal})
-    return ReplyOut.model_validate(reply)
+    if not mobile and body.send_email:await prepare_reply_email(db,t,reply)
+    await audit(db, request, "ticket.reply", "ticket", t.id,before=before,
+                after={"internal":internal,'author_type':reply.author_type,'source':reply.source,'status':t.status,
+                       'delivery_status':reply.mail_delivery_status})
+    await db.commit()
+    if not mobile and reply.mail_delivery_status=='queued':
+        await deliver_reply_email(reply.id,request);await db.refresh(reply)
+    return ReplyOut.model_validate(reply) if mobile else AdminReplyOut.model_validate(reply)
 
 
 # ---------- 8.6 Conversación ----------
-@router.get("/tickets/{ticket_id}/replies", response_model=Page[ReplyOut], dependencies=[require("support")])
+@router.get("/tickets/{ticket_id}/replies", response_model=Page[AdminReplyOut] | Page[ReplyOut])
 async def list_replies(ticket_id: str, request: Request, db: Db,
+                       actor: models.AdminUser | models.AppAccount = support_reader(),
                        page: int = Query(default=1, ge=1),
                        page_size: int = Query(default=25, ge=1, le=100)):
     t = await _get_ticket(db, ticket_id)
+    mobile=isinstance(actor,models.AppAccount)
+    if mobile and t.requester_user_id!=actor.id:raise not_found()
     stmt = select(models.TicketReply).where(models.TicketReply.ticket_id == t.id)
+    if mobile:stmt=stmt.where(models.TicketReply.internal.is_(False))
     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
     rows = (await db.execute(stmt.order_by(models.TicketReply.created_at, models.TicketReply.id)
                              .offset((page - 1) * page_size).limit(page_size))).scalars().all()
     await audit(db, request, "ticket.conversation_read", "ticket", t.id,
                 metadata={"page": page, "page_size": page_size})
-    return Page(items=[ReplyOut.model_validate(r) for r in rows],
-                page=page, page_size=page_size, total=total)
+    if mobile:return Page[ReplyOut](items=[ReplyOut.model_validate(r) for r in rows],page=page,page_size=page_size,total=total)
+    return Page[AdminReplyOut](items=[AdminReplyOut.model_validate(r) for r in rows],page=page,page_size=page_size,total=total)

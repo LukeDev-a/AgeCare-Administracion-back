@@ -56,7 +56,7 @@ async def refresh_linked(db, now=None, *, prepare=False, all_accounts=False):
             or row.id != uuid5(NAMESPACE_URL, row.external_id) for row in activities):
         raise ValueError('LINKED_COHORT_FOREIGN_ACTIVITY')
     from app.commercial_analytics import VALID_ACTIONS
-    new_accounts, new_activities = 0, 0
+    new_accounts, new_activities, changed_profiles = 0, 0, 0
     preview_ids = set((await db.scalars(select(models.AppPreviewAccess.user_id))).all())
     for account in accounts.values():
         subscription = subscriptions_by_user.get(account.id)
@@ -67,8 +67,14 @@ async def refresh_linked(db, now=None, *, prepare=False, all_accounts=False):
         stored = existing.get(account.id)
         if stored is not None:
             if (stored.external_id != external or stored.data_origin != 'demo'
-                    or as_utc(stored.created_at) != created or stored.profile != profile):
+                    or as_utc(stored.created_at) != created):
                 raise ValueError('LINKED_COHORT_ACCOUNT_CHANGED')
+            if stored.profile != profile:
+                # Solo identidades registradas en la app, sin actividad sintética previa.
+                if account.id not in preview_ids or any(a.account_id==account.id for a in activities):
+                    raise ValueError('LINKED_COHORT_ACCOUNT_CHANGED')
+                stored.profile=profile
+                changed_profiles+=1
         else:
             db.add(AnalyticsAccount(id=account.id, external_id=external,
                 profile=profile, data_origin='demo', created_at=created))
@@ -89,7 +95,7 @@ async def refresh_linked(db, now=None, *, prepare=False, all_accounts=False):
     if marker is None:
         marker = AnalyticsSource(name=MARKER, data_origin='demo', available_through=through, updated_at=now, revision=0)
         db.add(marker)
-    elif as_utc(marker.available_through) >= through and not new_accounts and not new_activities:
+    elif as_utc(marker.available_through) >= through and not new_accounts and not new_activities and not changed_profiles:
         return {'status': 'current', 'accounts': len(ids)}
     marker.available_through = through
     marker.updated_at = now

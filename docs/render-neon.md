@@ -1,5 +1,9 @@
 # Render + Neon — demostración de AgeCare
 
+## Neon migrado a0025 — 29 de noviembre de 2026
+
+Usuario autorizó aplicar0023/0024/0025 tras fallar Render por esquema pendiente. Ejecutado scripts.migrate_neon_0025 --apply: transacción0022→0025, TLS/destino/rol limitado verificados. Se añadieron únicamente support_ticket_surveys, app_preview_access y app_preview_invitations, vacías. Huellas y cantidades de las46tablas existentes conservadas, incluidas32cuentas/32suscripciones/64cobros. Permisos DML concedidos al runtime solo para las tres tablas nuevas; auditoría mantiene SELECT/INSERT y trigger inmutable. Perfiles privados y claves intactos; sin seed, copia de local, envío o activación de funciones locales. Evidencia backups/neon-schema-0025-20261130T022034007880Z/report.json y before.enc (resguardo de revisión/huellas, no copia completa de datos). check_database del perfil de Render aprobó0025. Pendiente usuario reintentar despliegue Render y comprobar /health público; no se ejecutó despliegue desde esta operación.
+
 ## Neon migrado hasta0022 — 19nov2026
 
 Por autorización explícita del usuario, scripts.migrate_neon_0022 comprobó0021,45tablas incluidaversión,TLS verificado y auditoría protegida; tras7pruebas aisladas aplicó0021→0022 en transacción. Creó analytics_usage_accounts/analytics_usage_sessions e índices,ambasvacías. Huellas de44tablas existentes idénticas antes/después en la transacción:32cuentas/8adultos/19vínculos,32suscripciones/64cobros,6contenidos/20candidatos,30juegos,254tickets,configuración y auditoría conservados. No seed,copia de datos locales,correos,proveedores ni rotación de secretos.

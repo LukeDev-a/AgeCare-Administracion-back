@@ -6,10 +6,11 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select,cast,String
 
 from app import models
 from app.audit import AUDIT_ACTIONS, _mask
+from app.audit_identity import identity,historical_identities,app_reference_filter
 from app.deps import Db, require
 from app.errors import invalid
 from app.schemas.common import Page
@@ -44,8 +45,12 @@ def filtered_audit(
             raise invalid("RANGE_TOO_WIDE", "El rango temporal no puede superar 90 días. Acótalo.")
     # También excluye el ruido histórico del listado, conteo y exportación.
     stmt = select(models.AuditLog).where(models.AuditLog.action.in_(AUDIT_ACTIONS))
-    for column, value in ((models.AuditLog.actor_id, actor_id),
-                          (models.AuditLog.action, action),
+    if actor_id is not None:
+        legacy_app=app_reference_filter([actor_id],[actor_id.hex])
+        stmt=stmt.where(or_(models.AuditLog.actor_id==actor_id,
+            models.AuditLog.event_metadata['app_account_id'].as_string()==str(actor_id),
+            models.AuditLog.actor_id.is_(None)&legacy_app))
+    for column, value in ((models.AuditLog.action, action),
                           (models.AuditLog.entity_type, entity_type),
                           (models.AuditLog.entity_id, entity_id)):
         if value is not None:
@@ -61,9 +66,13 @@ def filtered_audit(
                             if any(q.casefold() in label.casefold() for label in labels)]
         # No buscar en JSON completo: permitiría inferir secretos heredados por coincidencias.
         fields = [models.AuditLog.actor_name, models.AuditLog.action, models.AuditLog.entity_type]
+        fields.append(models.AuditLog.event_metadata['app_account_name'].as_string())
         fields += [snapshot[key].as_string() for snapshot in (models.AuditLog.before, models.AuditLog.after)
                    for key in ('title', 'name', 'full_name', 'subject', 'slug')]
-        stmt = stmt.where(or_(models.AuditLog.action.in_(matching_actions),
+        current_accounts=select(models.AppAccount.id).where(models.AppAccount.full_name.ilike(pattern,escape='\\'))
+        current_strings=select(func.replace(cast(models.AppAccount.id,String),'-','')).where(models.AppAccount.full_name.ilike(pattern,escape='\\'))
+        historical_match=models.AuditLog.actor_id.is_(None)&models.AuditLog.event_metadata['app_account_name'].as_string().is_(None)&app_reference_filter(current_accounts,current_strings)
+        stmt = stmt.where(or_(historical_match,models.AuditLog.action.in_(matching_actions),
                              *(column.ilike(pattern, escape="\\") for column in fields)))
     return stmt
 
@@ -71,21 +80,29 @@ def filtered_audit(
 FilteredAudit = Annotated[object, Depends(filtered_audit)]
 
 
-def entry_out(row: models.AuditLog) -> AuditEntryOut:
+def entry_out(row: models.AuditLog, recovered=None) -> AuditEntryOut:
     before = _mask(dict(row.before or {}))
     before.pop("__audit", None)
     after = _mask(dict(row.after or {}))
     after.pop("__audit", None)
     label, module = AUDIT_ACTIONS[row.action]
+    if row.action=='ticket.reply' and after.get('source')=='email':
+        label='Registró un correo recibido del solicitante'
+    if after.get('profession')=='doctor':
+        label={'app_preview.caregiver_apply':'Envió una postulación de médico',
+               'marketplace.caregiver_update':'Modificó un perfil médico',
+               'marketplace.certificate_review':'Revisó un documento de médico',
+               'marketplace.certificate_download':'Consultó un documento de médico'}.get(row.action,label)
     if row.action == "games.toggle" and "is_active" in after:
         label = "Activó un juego o aplicación" if after["is_active"] else "Desactivó un juego o aplicación"
+    if row.action=='app_preview.care_decide':
+        label={'accepted':'Aceptó una solicitud de cuidado','rejected':'Rechazó una solicitud de cuidado'}.get(after.get('status'),label)
     values = {**before, **after}
     name = next((str(values[key]) for key in ("title", "name", "full_name", "subject", "slug") if values.get(key)), "")
     if not name and values.get("number"):
         name = f"Ticket #{values['number']}"
     return AuditEntryOut(
-        id=row.id, actor={"admin_id": str(row.actor_id) if row.actor_id else None,
-                          "name": row.actor_name, "role": row.actor_role},
+        id=row.id, **identity(row,recovered),
         action=row.action, entity_type=row.entity_type, entity_id=row.entity_id,
         before=before or None, after=after or None,
         metadata={k: v for k, v in _mask(row.event_metadata or {}).items()
@@ -101,7 +118,8 @@ async def audit_log(db: Db, stmt: FilteredAudit,
     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
     rows = (await db.execute(stmt.order_by(models.AuditLog.created_at.desc(), models.AuditLog.id.desc())
                             .offset((page - 1) * page_size).limit(page_size))).scalars().all()
-    return Page(items=[entry_out(row) for row in rows], total=total, page=page, page_size=page_size)
+    recovered=await historical_identities(db,rows)
+    return Page(items=[entry_out(row,recovered.get(row.id)) for row in rows], total=total, page=page, page_size=page_size)
 
 
 def csv_cell(value) -> str:
@@ -118,11 +136,12 @@ async def export_audit(db: Db, stmt: FilteredAudit):
         raise invalid("EXPORT_TOO_LARGE", "La exportación admite 5000 eventos. Acota los filtros.")
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer)
-    writer.writerow(["Fecha UTC", "Usuario", "Rol", "Acción", "Módulo", "Registro", "ID registro"])
+    writer.writerow(["Fecha UTC", "Usuario", "Rol", "Acción", "Módulo", "Registro", "ID registro", "Origen"])
+    recovered=await historical_identities(db,rows)
     for row in rows:
-        entry = entry_out(row)
+        entry = entry_out(row,recovered.get(row.id))
         writer.writerow([csv_cell(v) for v in (
-            as_utc(row.created_at).isoformat(), row.actor_name, row.actor_role,
-            entry.action_label, entry.module_label, entry.entity_name, row.entity_id)])
+            as_utc(row.created_at).isoformat(), entry.responsible_label, entry.actor['role'],
+            entry.action_label, entry.module_label, entry.entity_name, row.entity_id, entry.origin_label)])
     return Response("\ufeff" + buffer.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="agecare-auditoria.csv"'})

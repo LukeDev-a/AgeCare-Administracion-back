@@ -145,6 +145,7 @@ async def accept(db,request,token,password):
     row.payload_encrypted=None
     await db.flush()
     await refresh_unified(db,at)
+    request.state.app_account = user
     await audit(db,request,'app_preview.accept_invite','app_accounts',user.id,
         after={'name':user.full_name,'patient_id':str(patient.id),'role':'elder','source':'app_local'})
     return {'activated':True,'email':row.email}

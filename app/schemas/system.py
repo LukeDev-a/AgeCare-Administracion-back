@@ -106,6 +106,9 @@ LegalDocumentsOut.model_rebuild()
 
 # ---- Auditoría ----
 class AuditEntryOut(BaseModel):
+    origin: str = 'unknown'
+    origin_label: str = 'Origen no registrado'
+    responsible_label: str = 'Sin identidad registrada'
     id: UUID
     actor: dict
     action: str

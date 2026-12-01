@@ -67,3 +67,15 @@ Respaldos y recuperación del servidor deben gestionarse al desplegar; esto no a
 `tests/test_phase17_audit.py`: accesos, rechazo MFA/recuperación, política de fallos intacta, consulta sensible, identidad eliminada, secretos, rangos/valores por defecto y roles. `tests/test_audit_migration.py`: legado SQLite. `tests/check_audit_postgres.py`: exclusivamente base vacía `agecare_audit_check_*`, migración idempotente, permisos efectivos y rechazo de modificaciones/DDL, login correcto/fallido bajo cuenta limitada, conservación histórica y limpieza de rol de prueba. Las pruebas no usan SMTP ni Gemini.
 
 La API/base habitual no se reinició ni migró durante el desarrollo. Falta aplicar la entrega y revisión visual del usuario; las pruebas de PostgreSQL se hicieron en base temporal eliminada al terminar.
+
+## Origen y responsable (30 de noviembre de 2026)
+
+Integración de soporte local posterior: ticket.create y ticket.conversation_read también registran el origen Aplicación AgeCare y la cuenta de sesión al usar las rutas compartidas. El usuario solo recibe respuestas públicas y cuenta/página propias; la consulta administrativa conserva todo su historial autorizado. No se incorporan cuerpos de mensajes a auditoría. Ver soporte-app-local.md.
+
+El listado, el detalle y el CSV separan el origen de la identidad responsable: Consola de administración, Aplicación AgeCare, Proceso automático u Origen no registrado. Las cuentas móviles no ocupan el identificador administrativo. Los eventos nuevos de la app conservan una fotografía del nombre y UUID en event_metadata, obtenida del acceso validado por el servidor; no se aceptan identidades declaradas por el navegador.
+
+En eventos anteriores solo se recupera identidad mediante referencias explícitas de la operación (cuenta creada, suscripción, solicitante o perfil de cuidadora vinculado). La recuperación es de lectura, no reescribe auditoría y muestra que el nombre corresponde a la cuenta actual. Sin referencia suficiente se presenta Cuenta de la aplicación sin identificar. Sin autenticación queda reservado a eventos de la consola sin identidad autenticada, como intentos fallidos de acceso. Los procesos automáticos reconocidos muestran Sistema.
+
+La búsqueda admite nombres de cuentas de la app y el identificador avanzado admite cuentas administrativas o de la app. El selector de personal sigue limitado al personal. El CSV agrega Origen como última columna y conserva las columnas anteriores. La respuesta pública de auditoría conserva su lista limitada de metadatos: la procedencia e identidad se exponen en campos estructurados, no como JSON técnico completo. No requiere migración.
+
+Validación: tests/test_audit_origin.py y tests/test_audit.py (8 pruebas correctas); pruebas del frontend audit-meta/audit-phase17 (8 correctas), compilación y revisión estática correctas. Sin correos, Gemini ni reescritura de eventos históricos.

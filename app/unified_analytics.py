@@ -116,13 +116,19 @@ async def refresh_unified(db, now=None, *, prepare=False):
     # Las observaciones del recorrido local no pertenecen al generador sintético.
     observed_keys = {key for key,row in known_sessions.items() if row.account_id in preview_ids
         and key==session_id(row.account_id,row.started_at) and row.data_origin=='demo'}
-    added_accounts, added_sessions = 0, 0
+    added_accounts, added_sessions, changed_profiles = 0, 0, 0
     expected_keys = set()
     for account, user in members:
         known = known_accounts.get(account.id)
-        if known and (known.profile != account.profile or known.data_origin != 'demo'
+        if known and (known.data_origin != 'demo'
                 or as_utc(known.created_at) != as_utc(account.created_at)):
             raise ValueError('UNIFIED_ACCOUNT_CHANGED')
+        if known and known.profile != account.profile:
+            if account.id not in preview_ids or any(row.account_id==account.id and key not in observed_keys
+                    for key,row in known_sessions.items()):
+                raise ValueError('UNIFIED_ACCOUNT_CHANGED')
+            known.profile=account.profile
+            changed_profiles+=1
         if known is None:
             db.add(UsageAccount(id=account.id, profile=account.profile, created_at=account.created_at, data_origin='demo'))
             added_accounts += 1
@@ -158,7 +164,7 @@ async def refresh_unified(db, now=None, *, prepare=False):
     if set(known_sessions)-expected_keys-observed_keys:
         raise ValueError('UNIFIED_UNKNOWN_SESSIONS')
     await db.flush()
-    if marker and as_utc(marker.available_through) >= end and not added_accounts and not added_sessions:
+    if marker and as_utc(marker.available_through) >= end and not added_accounts and not added_sessions and not changed_profiles:
         return {'status':'current','through':str(through)}
     await aggregates(db, through, features, now, account_ids=ids)
     if marker is None:

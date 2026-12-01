@@ -1,5 +1,9 @@
 # Altas diarias del escenario local
 
+## Corrección de colisión de correo — 27nov2026
+
+La aceptación de invitación fallaba con500 GROWTH_EXISTING_BATCH_CONFLICT al refrescar analítica: un correo del primer lote diario ya pertenecía a otra cuenta. Flutter mostraba error genérico de Internet. El generador conserva el registro previo y el nombre de la nueva identidad, pero desambigua su correo con fecha/posición/intento; conflictos de UUID siguen rechazándose con rollback. El cliente local ahora indica fallo de comunicación con la API sin atribuirlo a Internet.30backend y10Flutter correctos. API local actualizada; cursor avanzó al27nov, lote26nov recuperado20cuentas/4planes/4cobros. Respaldo elder-access-before-20261127T035038Z.json; comparación de TODAS las filas previas en cinco tablas confirma que quedaron intactas. Invitación enviada conserva accepted_at vacío para reintento por usuario; no se manejó su contraseña/token ni se envió otro correo. Sin migración nueva ni Neon.
+
 Implementado por petición del usuario el25nov2026. Sustituye la tarea previamente pospuesta, sin sustituir las32cuentas existentes. Es generación de ejemplos persistidos; no registra usuarios autenticados de la app ni ejecuta cargos en una pasarela.
 
 ## Calendario y funcionamiento

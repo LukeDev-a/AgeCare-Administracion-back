@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from fastapi import Request
-from sqlalchemy import select, text
+from sqlalchemy import select, text, func
 from app import models
 from app.analytics_models import AnalyticsSource
 from app.audit import audit
@@ -44,6 +44,18 @@ def identity(day, index):
     name = f'{NAMES[ordinal % len(NAMES)]} {SURNAMES[ordinal // len(NAMES)]}'
     address = normalize('NFKD', name.lower()).encode('ascii', 'ignore').decode().replace(' ', '.')+'@gmail.com'
     return name, address
+
+
+async def available_email(db, day, index):
+    """Conservar correos existentes; desambiguar solo la nueva identidad ficticia."""
+    original = identity(day, index)[1]
+    local, domain = original.rsplit('@', 1)
+    candidate = original
+    attempt = 0
+    while await db.scalar(select(models.AppAccount.id).where(func.lower(models.AppAccount.email) == candidate)):
+        attempt += 1
+        candidate = f'{local}.{day:%Y%m%d}.{index + 1}.{attempt}@{domain}'
+    return candidate
 
 
 def first_activity(account_id, created):
@@ -127,8 +139,9 @@ async def refresh_growth(db, now):
         for index in range(20):
             account_id = identifier(day,index)
             name, email = identity(day,index)
-            if await db.get(models.AppAccount,account_id) or await db.scalar(select(models.AppAccount.id).where(models.AppAccount.email == email)):
+            if await db.get(models.AppAccount,account_id):
                 raise ValueError('GROWTH_EXISTING_BATCH_CONFLICT')
+            email = await available_email(db, day, index)
             db.add(models.AppAccount(id=account_id, full_name=name, email=email, is_active=True, created_at=created))
             await db.flush()
             db.add(models.AppMembership(id=identifier(day,index,'membership'), patient_id=identifier(day,index//5,'patient'),

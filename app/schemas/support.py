@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, StrictBool
 
 from app.enums import (AppRole, PlanCode, TicketCategory, TicketChannel, TicketPriority,
                        TicketStatus)
@@ -147,8 +147,18 @@ class TicketPatchIn(BaseModel):
 
 
 class ReplyCreateIn(BaseModel):
+    model_config={'extra':'forbid','str_strip_whitespace':True}
     body: str = Field(min_length=1, max_length=8000)
     internal: bool = False
+    request_id: UUID | None = None
+    source: Literal['console','email'] = 'console'
+    send_email: StrictBool = False
+    confirmed: StrictBool = False
+
+class ReplyMailRetryIn(BaseModel):
+    model_config={'extra':'forbid'}
+    retry_email_id: UUID
+    confirmed: StrictBool
 
 
 class ReplyOut(BaseModel):
@@ -159,5 +169,11 @@ class ReplyOut(BaseModel):
     body: str
     internal: bool
     created_at: datetime
+    source: str = 'legacy'
 
     model_config = {"from_attributes": True}
+
+class AdminReplyOut(ReplyOut):
+    recorded_by_name: str | None
+    mail_delivery_status: str
+    mail_attempts: int

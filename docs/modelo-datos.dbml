@@ -504,6 +504,13 @@ Table support_ticket_surveys {
 
 Table support_ticket_replies {
   id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  source varchar(12) [not null, default: 'legacy']
+  recorded_by_name varchar(120) [null]
+  mail_delivery_status varchar(24) [not null, default: 'not_requested']
+  mail_payload_encrypted text [null]
+  mail_attempts integer [not null, default: 0]
+  mail_message_id varchar(254) [null]
+  mail_attempted_at timestamptz [null]
   ticket_id uuid [not null]
   author_type varchar(10) [not null]
   author_id uuid [null, note: 'Identificador sin clave foránea declarada en este modelo.']
@@ -603,6 +610,11 @@ Table content_control {
 
 Table marketplace_caregivers {
   id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  profession varchar(12) [not null, default: 'caregiver']
+  registration_number varchar(60) [null]
+  version integer [not null, default: 1]
+  app_account_id uuid [null]
+  application_hash varchar(64) [null]
   name varchar(120) [not null]
   email varchar(254) [not null]
   zone varchar(80) [not null]
@@ -620,9 +632,52 @@ Table marketplace_caregivers {
   reviewed_by_name varchar(120) [null]
 
   indexes {
+    app_account_id [unique]
+    registration_number [unique]
     status [name: 'ix_marketplace_caregivers_status']
     zone [name: 'ix_marketplace_caregivers_zone']
   }
+
+  Note: 'Restricciones CHECK: profession IN (\'caregiver\',\'doctor\')'
+}
+
+Table caregiver_certificates {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  caregiver_id uuid [not null]
+  filename varchar(120) [not null]
+  media_type varchar(40) [not null]
+  size_bytes integer [not null]
+  file_encrypted text [not null]
+  verified boolean [not null, note: 'Valor inicial asignado por Python: False']
+  version integer [not null, note: 'Valor inicial asignado por Python: 1']
+  verified_at timestamptz [null]
+  verified_by_name varchar(120) [null]
+  review_note varchar(500) [null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    caregiver_id [name: 'ix_caregiver_certificates_caregiver_id']
+  }
+}
+
+Table care_requests {
+  id uuid [pk, not null, note: 'Valor inicial generado por Python al insertar; no es un DEFAULT SQL.']
+  patient_id uuid [not null]
+  caregiver_id uuid [not null]
+  requester_id uuid [not null]
+  message varchar(1000) [not null]
+  status varchar(12) [not null, note: 'Valor inicial asignado por Python: pending']
+  version integer [not null, note: 'Valor inicial asignado por Python: 1']
+  created_at timestamptz [not null, default: `now()`]
+  decided_at timestamptz [null]
+
+  indexes {
+    caregiver_id [name: 'ix_care_requests_caregiver_id']
+    patient_id [name: 'ix_care_requests_patient_id']
+    requester_id [name: 'ix_care_requests_requester_id']
+  }
+
+  Note: 'Restricciones CHECK: status IN (\'pending\',\'accepted\',\'rejected\')'
 }
 
 Table marketplace_products {
@@ -883,6 +938,11 @@ Ref: ops_incident_emails.incident_id > ops_incidents.id [delete: cascade]
 Ref: support_tickets.assigned_to > admin_users.id
 Ref: support_ticket_surveys.ticket_id > support_tickets.id
 Ref: support_ticket_replies.ticket_id > support_tickets.id
+Ref: marketplace_caregivers.app_account_id > app_accounts.id
+Ref: caregiver_certificates.caregiver_id > marketplace_caregivers.id
+Ref: care_requests.caregiver_id > marketplace_caregivers.id
+Ref: care_requests.patient_id > app_patients.id
+Ref: care_requests.requester_id > app_accounts.id
 Ref: payment_subscriptions.user_id > app_accounts.id
 Ref: payment_charges.subscription_id > payment_subscriptions.id
 Ref: analytics_activity.account_id > analytics_accounts.id

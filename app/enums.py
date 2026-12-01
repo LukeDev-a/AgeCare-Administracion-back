@@ -105,6 +105,7 @@ class CaregiverStatus(StrEnum):
     pending = "pending"
     approved = "approved"
     suspended = "suspended"
+    rejected = "rejected"
 
 
 class ModerationItemType(StrEnum):

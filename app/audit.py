@@ -12,6 +12,7 @@ SENSITIVE_KEYS = {"password", "password_hash", "mfa_secret", "refresh_hash", "to
                   "cookie", "secret", "api_key", "recovery_code", "recovery_codes",
                   "recovery_hashes", "enrollment_token", "secret_encrypted", "payload_encrypted", "email_encrypted", "token_hash"}
 SENSITIVE_KEYS |= {"smtp_password", "brevo_api_key", "gemini_api_key", "encryption_key", "jwt_secret",
+                   "mail_payload_encrypted",
                    "session_hash",
                    "session_hash",
                    "totp", "otp", "mfa_qr", "qr_code", "qr_data_url", "otpauth_uri",
@@ -19,6 +20,13 @@ SENSITIVE_KEYS |= {"smtp_password", "brevo_api_key", "gemini_api_key", "encrypti
 
 # Una consulta, un clic o la gestión técnica de una sesión no son cambios de negocio.
 BUSINESS_ACTIONS = {
+    'ticket.email_retry': ('Reintentó el correo de una respuesta', 'Soporte'),
+    'ticket.email_delivery': ('Registró el resultado del envío de una respuesta', 'Soporte'),
+    'app_preview.care_request': ('Solicitó la participación de una cuidadora', 'Usuarios y pacientes'),
+    'app_preview.care_decide': ('Respondió una solicitud de cuidado', 'Usuarios y pacientes'),
+    'app_preview.caregiver_apply': ('Envió una postulación de cuidadora', 'Marketplace'),
+    'marketplace.certificate_review': ('Revisó un certificado de cuidadora', 'Marketplace'),
+    'marketplace.certificate_download': ('Consultó un certificado de cuidadora', 'Marketplace'),
     'app_preview.invite': ('Invitó al adulto mayor a habilitar su acceso', 'Usuarios y pacientes'),
     'app_preview.accept_invite': ('Activó el acceso del adulto mayor desde una invitación', 'Usuarios y pacientes'),
     'app_preview.patient_create': ('Agregó una ficha de adulto mayor desde la app local', 'Usuarios y pacientes'),
@@ -97,7 +105,7 @@ SECURITY_ACTIONS = {
     "ticket.conversation_read": ("Consultó una conversación de soporte", "Soporte"),
 }
 AUDIT_ACTIONS = {**BUSINESS_ACTIONS, **SECURITY_ACTIONS}
-SENSITIVE_READ_ACTIONS = {'payments.read', 'ticket.conversation_read', 'end_users.demo_read', 'patients.demo_read',
+SENSITIVE_READ_ACTIONS = {'marketplace.certificate_download', 'payments.read', 'ticket.conversation_read', 'end_users.demo_read', 'patients.demo_read',
                           'end_users.demo_list', 'patients.demo_list'}
 
 
@@ -120,14 +128,20 @@ async def audit(db: AsyncSession, request: Request, action: str,
     if action not in AUDIT_ACTIONS or not allowed_method:
         return
     actor = actor or getattr(request.state, "actor", None)
+    app_account = getattr(request.state, 'app_account', None)
+    provenance = {}
+    if actor is not None:
+        provenance={'origin':'console'}
+    elif app_account is not None:
+        provenance={'origin':'application','app_account_id':str(app_account.id),'app_account_name':app_account.full_name}
     db.add(models.AuditLog(
         **({'created_at': occurred_at} if occurred_at is not None else {}),
         id=record_id, actor_id=actor.id if actor else None,
         actor_name=actor.full_name if actor else None, actor_role=actor.role if actor else None,
         action=action, entity_type=entity_type, entity_id=entity_id,
         before=_mask(before), after=_mask(after),
-        event_metadata=_mask({k: v for k, v in (metadata or {}).items()
-                              if k in {"outcome", "reason", "page", "page_size", "request_id", "identity_verified"}}) or None,
+        event_metadata=_mask({**{k: v for k, v in (metadata or {}).items()
+                              if k in {"outcome", "reason", "page", "page_size", "request_id", "identity_verified"}},**provenance}) or None,
         ip=request.client.host if request.client else None,
         user_agent=(request.headers.get("user-agent") or "")[:300],
     ))

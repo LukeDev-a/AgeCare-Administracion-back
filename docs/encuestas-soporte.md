@@ -2,6 +2,16 @@
 
 Ampliación autorizada el 24 de noviembre de 2026. Reincorpora satisfacción del ticket, anteriormente excluida. No sustituye las respuestas públicas ni las notas internas del personal.
 
+## Corrección de destinatarios y envío selectivo — 30nov2026
+
+app_accounts ahora contiene tanto ejemplos precargados como cuentas creadas/activadas desde la app. La protección consulta AppPreviewAccess: una cuenta sin acceso propio sigue bloqueada como demo_recipient; una cuenta con acceso puede recibir la encuesta si está activa y su correo coincide con el del ticket. Cuenta desactivada o correo diferente produce recipient_unavailable. Se valida al preparar y nuevamente antes de enviar; no se enlazan personas por coincidencia de nombre/correo. Las sesiones pueden estar cerradas o vencidas: la existencia del acceso acredita el recorrido de registro, no exige que el usuario esté conectado para recibir correo.
+
+El botón Enviar encuesta permite recuperar estados demo_recipient/recipient_unavailable y encuestas pendientes, sin modificar los tickets previos. POST survey confirma cola/auditoría antes de realizar un intento selectivo con ticket_id y destinatario exactos; devuelve el estado actualizado. No activa el worker general ni consume otras encuestas en cola. Repetir sobre una encuesta enviada no duplica el correo. La resolución automática conserva la preparación; con worker apagado el envío lo inicia el personal con ese botón. Se conserva el límite de reintentos/espera y sent solo acredita aceptación del proveedor.
+
+49pruebas backend de encuestas/soporte y16React dirigidas correctas, incluidos recuperación del bloqueo, identidad precargada protegida, comprobación antes del envío, solo ticket elegido y respuesta única. Transporte simulado en todas las pruebas; no se enviaron correos reales. API local actualizada sin migración ni modificación de encuestas bloqueadas; el personal reintenta desde la consola. No Neon ni cambios de variables/clave de cifrado.
+
+Las reglas de esta sección sustituyen las referencias históricas inferiores que consideraban ficticia cualquier app_account y que exigían habilitar el worker general para un envío puntual.
+
 ## Flujo
 
 Al pasar un ticket a Resuelto se prepara una encuesta y un correo para su solicitante, en la misma transacción. Resolver no espera al proveedor de correo. El enlace lleva a `/encuesta-soporte#token=…`, sin inicio de sesión administrativo. El formulario retira el fragmento de la barra de dirección; el token solo se mantiene en memoria y se envía en el cuerpo de peticiones POST.

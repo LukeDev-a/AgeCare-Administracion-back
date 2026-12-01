@@ -82,6 +82,9 @@ async def reject(item_id: UUID, body: RejectIn, request: Request, db: Db,
         raise invalid("NOTE_REQUIRED", "Con motivo «other» debes detallar la razón del rechazo.")
     m = await _get_pending(db, item_id)
     m.status = ModerationStatus.rejected
+    if m.review_id is not None:
+        review = await db.get(models.CaregiverReview, m.review_id, with_for_update=True)
+        review.hidden = True
     m.reject_reason_code = body.reason_code
     m.decision_note = body.note or None
     m.decided_by = admin.id
